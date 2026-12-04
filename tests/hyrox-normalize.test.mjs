@@ -5,6 +5,14 @@ import {
 } from '../supabase/functions/hyrox-results/normalize.mjs';
 
 const sourceUrl = 'https://results.hyrox.com/season-7/?content=detail&idp=ATHLETE_1&event=HPRO_RACE_1&lang=EN_CAP&event_main_group=2025+Valencia';
+test('accepts the exact official index.php URL shared by the athlete and canonicalizes only its path', () => {
+  const url = 'https://results.hyrox.com/season-8/index.php?content=detail&fpid=list&pid=list&idp=LR3MS4JI4F4DAB&lang=EN_CAP&event=HD_LR3MS4JI156B&family=&pidp=ranking_nav&ranking=time_finish_netto&search%5Bsex%5D=X&search%5Bage_class%5D=%25&search%5Bnation%5D=%25&search_event=HD_LR3MS4JI156B';
+  const result = parseOfficialResultUrl(url);
+  assert.equal(result.sourceId, 'hyrox:8:HD_LR3MS4JI156B:LR3MS4JI4F4DAB');
+  assert.equal(result.url, url.replace('/index.php?', '/?'));
+  assert.equal(parseOfficialResultUrl(result.url).sourceId, result.sourceId);
+  for (const path of ['other.php', 'index.php/extra', 'INDEX.php', 'index.php.evil']) assert.throws(() => parseOfficialResultUrl(url.replace('index.php', path)));
+});
 const makeRow = (overrides = {}) => ({
   season: '24/25', eventName: '2025 Valencia', raceDate: '2025-04-12',
   division: 'HYROX PRO - Saturday', entryName: 'Araújo, João (BRA)',

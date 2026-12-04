@@ -56,7 +56,7 @@ export function parseOfficialResultUrl(value) {
   if (url.protocol !== 'https:' || url.hostname !== 'results.hyrox.com' || url.username || url.password || url.port) {
     throw new Error('Use um link HTTPS de results.hyrox.com, sem credenciais ou porta.');
   }
-  const path = /^\/season-([1-9]\d?)\/?$/.exec(url.pathname);
+  const path = /^\/season-([1-9]\d?)(?:\/(?:index\.php)?)?$/.exec(url.pathname);
   if (!path) throw new Error('O link precisa apontar para uma temporada da HYROX.');
   for (const key of ['content', 'idp', 'event', 'search_event']) {
     if (url.searchParams.getAll(key).length > 1) {
