@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createHyroxHandler } from '../supabase/functions/hyrox-results/handler.mjs';
+import { directUrl, hyresultProps, hyresultHtml } from './fixtures/hyresult.mjs';
 
 const actor = 'h6rO9Y744eNYMv0WT';
 const dataset = 'DatasetTest1234567';
@@ -17,14 +18,15 @@ const fixture = {
 const json = (data, status = 200, headers = {}) => new Response(JSON.stringify(data), {status, headers: {'Content-Type': 'application/json', ...headers}});
 const body = (action, extra = {}, auth = 'Bearer test-session', origin = 'https://ultrahybrid.com.br') => new Request('https://project.example/functions/v1/hyrox-results', {method:'POST',headers:{'Content-Type':'application/json',...(auth ? {Authorization:auth}:{}),...(origin ? {Origin:origin}: {})},body:JSON.stringify({action,...extra})});
 
-function setup({ rows = [fixture], token = 'test-apify-secret', explicit = dataset, user = 'user-one', authStatus = 200, scanLimit = '5000', runActor = actor, responseHook } = {}) {
+function setup({ rows = [fixture], token = 'test-apify-secret', referenceSecret = '', explicit = dataset, user = 'user-one', authStatus = 200, scanLimit = '5000', runActor = actor, responseHook } = {}) {
   const calls = [];
   let currentTime = fixedTime;
-  const settings = { SUPABASE_URL:'https://project.example', SUPABASE_PUBLISHABLE_KEYS:JSON.stringify({default:'public-test-key'}), APIFY_TOKEN:token, APIFY_HYROX_DATASET_ID:explicit, APIFY_HYROX_MAX_SCAN:scanLimit };
+  const settings = { SUPABASE_URL:'https://project.example', SUPABASE_PUBLISHABLE_KEYS:JSON.stringify({default:'public-test-key'}), APIFY_TOKEN:token, HYROX_REFERENCE_SECRET:referenceSecret, APIFY_HYROX_DATASET_ID:explicit, APIFY_HYROX_MAX_SCAN:scanLimit };
   const handler = createHyroxHandler({env:key=>settings[key],now:()=>currentTime,fetch:async (url, init)=>{
     calls.push({url,init});
     if (url === 'https://project.example/auth/v1/user') return json({id:user},authStatus);
     if (responseHook) { const response = responseHook(url,init); if(response) return response; }
+    if (url === 'https://www.hyresult.com/result/RESULT_TEST') return new Response(hyresultHtml(), {headers:{'content-type':'text/html'}});
     if (url === `https://api.apify.com/v2/actors/${actor}/runs/last?status=SUCCEEDED`) return json({data:{actId:runActor,status:'SUCCEEDED',defaultDatasetId:dataset}});
     if (url.startsWith(`https://api.apify.com/v2/datasets/${dataset}/items?`)) {
       const parsed = new URL(url), offset = Number(parsed.searchParams.get('offset')), limit = Number(parsed.searchParams.get('limit'));
@@ -61,10 +63,10 @@ test('validates the Supabase session; never forwards user JWT to Apify',async()=
 test('unconfigured service is explicit and does not contact Apify',async()=>{
   const app=setup({token:''});
   const status=await (await app.handler(body('status'))).json();
-  assert.deepEqual(status,{providers:[{id:'apify',label:'Apify · HYROX',configured:false}],canStartApify:false});
+  assert.deepEqual(status,{providers:[{id:'hyresult',label:'Link oficial · HYRESULT',configured:false,supports:['url']},{id:'apify',label:'Apify · HYROX',configured:false,supports:['name','url']}],canStartApify:false});
   const response=await app.handler(body('search',{name:'Runner Example'}));
   assert.equal(response.status,503);
-  assert.match((await response.json()).error,/conectar a conta Apify/);
+  assert.match((await response.json()).error,/configurada pelo responsável/);
   assert.ok(app.calls.every(call=>call.url.endsWith('/auth/v1/user')));
 });
 
@@ -122,9 +124,9 @@ test('rejects tampered and expired references without reading a dataset',async()
 
 test('official URLs are matched by season, race and result ID; arbitrary URLs never fetched',async()=>{
   const app=setup();
-  const found=await (await app.handler(body('search',{url:source}))).json();
+  const found=await (await app.handler(body('search',{provider:'apify',url:source}))).json();
   assert.equal(found.items.length,1);
-  const wrong=await (await app.handler(body('search',{url:source.replace('season-8','season-7')}))).json();
+  const wrong=await (await app.handler(body('search',{provider:'apify',url:source.replace('season-8','season-7')}))).json();
   assert.equal(wrong.items.length,0);
   const count=app.calls.length;
   assert.equal((await app.handler(body('search',{url:'https://127.0.0.1/secret'}))).status,400);
@@ -180,7 +182,7 @@ test('preflight allows only known origins and paid-run actions are not exposed',
 
 test('empty and malformed dataset rows preserve the raw offset used by detail',async()=>{
   const app=setup({rows:[{},[],null,fixture]});
-  const found=await (await app.handler(body('search',{url:source}))).json();
+  const found=await (await app.handler(body('search',{provider:'apify',url:source}))).json();
   assert.equal(found.items.length,1);
   const response=await app.handler(body('detail',{reference:found.items[0].reference}));
   assert.equal(response.status,200);
@@ -196,4 +198,94 @@ test('punctuation-only names cannot enumerate a dataset',async()=>{
   const response=await app.handler(body('search',{name:'...'}));
   assert.equal(response.status,400);
   assert.equal(app.calls.length,1);
+});
+
+test('auto URL search reads HYRESULT directly without requiring or calling an Apify dataset',async()=>{
+  const app=setup({explicit:'',responseHook:url=>url.startsWith('https://api.apify.com/')?json({error:'No dataset'},404):null});
+  const response=await app.handler(body('search',{provider:'auto',url:directUrl}));
+  assert.equal(response.status,200);
+  const found=await response.json();
+  assert.equal(found.provider,'hyresult');
+  assert.equal(found.items.length,1);
+  assert.equal(found.items[0].sourceId,'hyrox:8:HD_MEETING_TEST:RESULT_TEST');
+  assert.equal(found.items[0].sourceUrl,directUrl);
+  assert.equal(found.items[0].provider,'hyresult');
+  const detail=await app.handler(body('detail',{provider:'auto',reference:found.items[0].reference}));
+  assert.equal(detail.status,200);
+  const result=(await detail.json()).result;
+  assert.equal(result.total,'1:10:47');
+  assert.equal(result.penaltySeconds,180);
+  assert.equal(result.analysisTotalSeconds,4067);
+  assert.equal(result.importedAt,'2026-12-04T20:00:00.000Z');
+  assert.ok(app.calls.every(call=>!call.url.startsWith('https://api.apify.com/')));
+  for(const call of app.calls.filter(call=>call.url.startsWith('https://www.hyresult.com/'))) {
+    assert.deepEqual(call.init.headers,{Accept:'text/html','User-Agent':'UltraHybrid/1.0 (+https://ultrahybrid.com.br)'});
+    assert.equal(call.init.redirect,'error');
+    assert.equal(call.init.method,'GET');
+  }
+});
+
+test('a dedicated stable reference secret enables URL imports without an Apify token',async()=>{
+  const app=setup({token:'',referenceSecret:'a-dedicated-stable-private-secret'});
+  const status=await (await app.handler(body('status'))).json();
+  assert.equal(status.providers.find(provider=>provider.id==='hyresult').configured,true);
+  assert.equal(status.providers.find(provider=>provider.id==='apify').configured,false);
+  const found=await (await app.handler(body('search',{url:directUrl}))).json();
+  assert.equal(found.items.length,1);
+  assert.equal((await app.handler(body('detail',{reference:found.items[0].reference}))).status,200);
+  const nameSearch=await app.handler(body('search',{name:'Runner Example'}));
+  assert.equal(nameSearch.status,503);
+  assert.match((await nameSearch.json()).error,/Cole o link individual/);
+  assert.ok(app.calls.every(call=>!call.url.startsWith('https://api.apify.com/')));
+});
+
+test('direct references reject altered, expired, cross-user and cross-provider selections before fetching',async()=>{
+  const app=setup();
+  const found=await (await app.handler(body('search',{url:directUrl}))).json();
+  const reference=found.items[0].reference;
+  const calls=app.calls.length;
+  assert.equal((await app.handler(body('detail',{provider:'apify',reference}))).status,400);
+  assert.equal((await app.handler(body('detail',{reference:'a'+reference}))).status,400);
+  assert.equal(app.calls.length,calls+2);
+  const other=setup({user:'user-two'});
+  assert.equal((await other.handler(body('detail',{reference}))).status,400);
+  assert.equal(other.calls.length,1);
+  app.setTime(fixedTime+3600001);
+  assert.equal((await app.handler(body('detail',{reference}))).status,400);
+  assert.equal(app.calls.length,calls+3);
+});
+
+test('detail detects a material change since direct search instead of silently importing changed data',async()=>{
+  let changed=false;
+  const app=setup({responseHook:url=>{
+    if(!changed || !url.startsWith('https://www.hyresult.com/'))return null;
+    const props=hyresultProps();props.find(prop=>prop.station==='t_r4').time++;
+    return new Response(hyresultHtml(props),{headers:{'content-type':'text/html'}});
+  }});
+  const found=await (await app.handler(body('search',{url:directUrl}))).json();
+  changed=true;
+  const response=await app.handler(body('detail',{reference:found.items[0].reference}));
+  assert.equal(response.status,409);
+  assert.match((await response.json()).error,/dados da fonte mudaram/);
+});
+
+test('name search remains Apify-only and missing datasets guide users to paste an official link',async()=>{
+  const app=setup({explicit:'',responseHook:url=>url.startsWith('https://api.apify.com/')?json({error:'No dataset'},404):null});
+  const response=await app.handler(body('search',{name:'Runner Example'}));
+  assert.equal(response.status,404);
+  assert.match((await response.json()).error,/Cole o link individual/);
+  assert.ok(app.calls.every(call=>!call.url.startsWith('https://www.hyresult.com/')));
+});
+
+test('long valid official links survive a bounded signed reference without embedding the draft',async()=>{
+  const app=setup();
+  const url=directUrl+'&navigation='+('a'.repeat(3500));
+  const found=await (await app.handler(body('search',{url}))).json();
+  assert.equal(found.items.length,1);
+  assert.ok(found.items[0].reference.length<8192);
+  const payload=JSON.parse(Buffer.from(found.items[0].reference.split('.')[0],'base64url').toString('utf8'));
+  assert.equal(payload.provider,'hyresult');
+  assert.equal(typeof payload.digest,'string');
+  assert.equal(payload.result,undefined);
+  assert.equal((await app.handler(body('detail',{reference:found.items[0].reference}))).status,200);
 });

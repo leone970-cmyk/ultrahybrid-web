@@ -65,6 +65,42 @@ test('requires the published final time for an API import and preserves penaltie
   assert.equal(record.sourceId, 'hyrox:9:H_TEST:ATHLETE1'); assert.equal(record.athlete, 'Leone William');
 });
 
+test('official links choose the direct source even when the name-search provider was Apify', () => {
+  const c = context();
+  assert.equal(c.hyroxQueryProvider('apify', c.hyroxSearchQuery(officialURL)), 'hyresult');
+  assert.equal(c.hyroxQueryProvider('auto', c.hyroxSearchQuery(officialURL)), 'hyresult');
+  assert.equal(c.hyroxQueryProvider('hyresult', { name: 'Leone William' }), 'auto');
+  assert.equal(c.hyroxQueryProvider('apify', { name: 'Leone William' }), 'apify');
+});
+
+test('direct imports preserve verified penalty analysis and provenance without subtracting from splits', () => {
+  const c = context();
+  const draft = c.hyroxImportDraft(sample({ total: '1:10:47', officialTotalSeconds: 4247, penaltySeconds: 180,
+    analysisTotalSeconds: 9999, provider: 'hyresult', dataSourceUrl: 'https://www.hyresult.com/result/LR3MS4JI420A62',
+    raceContext: 'Ultramaratona na semana anterior; relato do atleta.' }), true);
+  const record = c.hyroxImportRecord(draft, []);
+  assert.equal(record.total, 4247);
+  assert.equal(record.officialTotalSeconds, 4247);
+  assert.equal(record.penaltySeconds, 180);
+  assert.equal(record.analysisTotalSeconds, 4067);
+  assert.equal(record.splits.run_4.tempo, 240);
+  assert.equal(record.penaltyOrigin, 'source');
+  assert.match(record.source, /HYRESULT/);
+  assert.equal(record.dataSourceUrl, 'https://www.hyresult.com/result/LR3MS4JI420A62');
+  assert.match(record.raceContext, /Ultramaratona/);
+});
+
+test('unknown or malformed penalties do not become zero or create an analytical time', () => {
+  const c = context();
+  for (const penaltySeconds of [undefined, null, '180', -1, 5000]) {
+    const draft = c.hyroxImportDraft(sample({ penaltySeconds, dataSourceUrl: 'https://www.hyresult.com.evil.test/result/ATHLETE' }), true);
+    const record = c.hyroxImportRecord(draft, []);
+    assert.equal(record.analysisTotalSeconds, undefined);
+    assert.equal(record.dataSourceUrl, undefined);
+  }
+  assert.equal(c.hyroxPenaltySummary({ total: 4247, penaltySeconds: 0 }).analysis, 4247);
+});
+
 test('keeps legacy pasted-text total calculation and optional missing Roxzone', () => {
   const c = context(), row = sample({ total: '' }); delete row.legs.roxzone;
   const record = c.hyroxImportRecord(c.hyroxImportDraft(row, false), []);

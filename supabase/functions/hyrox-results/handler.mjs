@@ -1,4 +1,5 @@
 import { normalizeApifyResult, apifySummary, parseOfficialResultUrl, matchesName } from './normalize.mjs';
+import { fetchHyresult, HyresultError } from './hyresult.mjs';
 
 const ACTOR_ID = 'h6rO9Y744eNYMv0WT';
 const API = 'https://api.apify.com/v2';
@@ -10,10 +11,12 @@ export class ImportError extends Error {
   constructor(message, status = 400) { super(message); this.status = status; }
 }
 
-// This integration only reads existing datasets. No action starts a paid Actor run.
+// Read-only sources: public HYRESULT pages and existing Apify datasets.
+// No action starts a paid Actor run.
 export function createHyroxHandler({ env, fetch: request = globalThis.fetch, now = Date.now }) {
   const setting = key => String(env(key) || '').trim();
   const token = setting('APIFY_TOKEN');
+  const referenceSecret = setting('HYROX_REFERENCE_SECRET') || token;
   const explicitDataset = setting('APIFY_HYROX_DATASET_ID');
   const base = setting('SUPABASE_URL').replace(/\/+$/, '');
   const publicKey = (() => {
@@ -53,7 +56,7 @@ export function createHyroxHandler({ env, fetch: request = globalThis.fetch, now
     catch { throw new ImportError('A consulta demorou ou a conexão falhou. Tente novamente.', 502); }
     if (!response.ok) {
       if (response.status === 401 || response.status === 403) throw new ImportError('A credencial do Apify não foi aceita. O responsável pelo app precisa verificar a conexão.', 502);
-      if (response.status === 404) throw new ImportError('Não há uma coleta disponível. Conclua uma execução desse ator no Apify para consultar os resultados.', 404);
+      if (response.status === 404) throw new ImportError('Não há uma coleta disponível para buscar por nome. Cole o link individual do resultado oficial para consultar diretamente pelo HYRESULT.', 404);
       if (response.status === 429) throw new ImportError('O serviço atingiu o limite temporário de consultas. Tente novamente mais tarde.', 429);
       throw new ImportError('O serviço de resultados não respondeu corretamente.', 502);
     }
@@ -71,14 +74,14 @@ export function createHyroxHandler({ env, fetch: request = globalThis.fetch, now
     const { value } = await apifyGet('/actors/' + ACTOR_ID + '/runs/last?status=SUCCEEDED');
     const run = value?.data;
     if (!run || run.status !== 'SUCCEEDED' || run.actId !== ACTOR_ID || !ID.test(run.defaultDatasetId || '')) {
-      throw new ImportError('Nenhuma execução concluída desse ator está disponível na conta Apify conectada.', 404);
+      throw new ImportError('Nenhuma coleta concluída está disponível para buscar por nome. Cole o link individual do resultado oficial para consultar diretamente pelo HYRESULT.', 404);
     }
     return { id: run.defaultDatasetId };
   }
 
   function b64(bytes) { return btoa(String.fromCharCode(...bytes)).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, ''); }
   function unb64(value) { return Uint8Array.from(atob(value.replace(/-/g, '+').replace(/_/g, '/') + '='.repeat((4 - value.length % 4) % 4)), ch => ch.charCodeAt(0)); }
-  async function key() { return signingKey ||= crypto.subtle.importKey('raw', encoder.encode(token), { name: 'HMAC', hash: 'SHA-256' }, false, ['sign', 'verify']); }
+  async function key() { return signingKey ||= crypto.subtle.importKey('raw', encoder.encode(referenceSecret), { name: 'HMAC', hash: 'SHA-256' }, false, ['sign', 'verify']); }
   async function signReference(data, user) {
     const value = b64(encoder.encode(JSON.stringify({ ...data, exp: now() + 3600000 })));
     const signature = await crypto.subtle.sign('HMAC', await key(), encoder.encode('hyrox-v1:' + user + ':' + value));
@@ -86,14 +89,41 @@ export function createHyroxHandler({ env, fetch: request = globalThis.fetch, now
   }
   async function readReference(value, user) {
     try {
-      if (typeof value !== 'string' || value.length > 2048) throw new Error();
+      if (typeof value !== 'string' || value.length > 8192) throw new Error();
       const [payload, signature, extra] = value.split('.');
       if (!payload || !signature || extra) throw new Error();
       if (!await crypto.subtle.verify('HMAC', await key(), unb64(signature), encoder.encode('hyrox-v1:' + user + ':' + payload))) throw new Error();
       const data = JSON.parse(new TextDecoder().decode(unb64(payload)));
-      if (!ID.test(data.ds) || !Number.isInteger(data.index) || data.index < 0 || data.index >= scanLimit || !(data.exp > now()) || data.exp > now() + 3600000) throw new Error();
+      if (!data || typeof data !== 'object' || Array.isArray(data) || !(data.exp > now()) || data.exp > now() + 3600000) throw new Error();
+      // References issued before the direct provider existed are Apify-only.
+      data.provider ||= 'apify';
+      if (data.provider === 'hyresult') {
+        const official = parseOfficialResultUrl(data.url);
+        if (official.sourceId !== data.sourceId || typeof data.digest !== 'string' || !/^[a-f0-9]{64}$/.test(data.digest)) throw new Error();
+      } else if (data.provider !== 'apify' || !ID.test(data.ds) || !Number.isInteger(data.index) || data.index < 0 || data.index >= scanLimit
+        || typeof data.name !== 'string' || data.name.length > 200 || typeof data.sourceId !== 'string') throw new Error();
       return data;
     } catch { throw new ImportError('A seleção expirou ou é inválida. Faça a busca novamente.', 400); }
+  }
+
+  async function resultDigest(result) {
+    const digest = new Uint8Array(await crypto.subtle.digest('SHA-256', encoder.encode(JSON.stringify(result))));
+    return Array.from(digest, byte => byte.toString(16).padStart(2, '0')).join('');
+  }
+
+  async function searchUrl(official, user) {
+    const result = await fetchHyresult(official.url, { fetch: request });
+    const reference = await signReference({ provider: 'hyresult', url: official.url, sourceId: result.sourceId, digest: await resultDigest(result) }, user);
+    return {
+      provider: 'hyresult', partial: false, scanTruncated: false, scanned: 1,
+      items: [{ id: result.sourceId, name: result.athlete, athlete: result.athlete,
+        event: result.event, division: result.division, date: result.date, category: result.category,
+        ageGroup: result.ageGroup, total: result.total, rank: result.rank, agRank: result.agRank,
+        sourceUrl: result.sourceUrl, dataSourceUrl: result.dataSourceUrl, sourceId: result.sourceId,
+        provider: 'hyresult', resultStatus: result.resultStatus, statusLabel: 'Concluído',
+        eligible: true, hasSplits: result.found > 2, notes: result.notes, reference }],
+      message: 'Resultado encontrado pelo link oficial no HYRESULT. Confira os participantes, a prova e a categoria antes de importar.',
+    };
   }
 
   async function search(input, user) {
@@ -105,6 +135,9 @@ export function createHyroxHandler({ env, fetch: request = globalThis.fetch, now
     } else if (name.replace(/[^\p{L}\p{N}]/gu, '').length < 3 || name.length > 120 || /[\u0000-\u001f]/.test(name)) {
       throw new ImportError('Digite o nome do atleta com pelo menos 3 letras.');
     }
+    if (official && input.provider !== 'apify') return searchUrl(official, user);
+    if (input.provider === 'hyresult') throw new ImportError('Cole o link individual do resultado oficial para consultar pelo HYRESULT.');
+    if (!token) throw new ImportError('A busca por nome precisa de uma conta Apify conectada no servidor. Cole o link individual do resultado oficial para consultar diretamente pelo HYRESULT.', 503);
     const collection = await dataset();
     const items = [];
     let offset = 0, scanned = 0, scanTruncated = false;
@@ -123,7 +156,7 @@ export function createHyroxHandler({ env, fetch: request = globalThis.fetch, now
         if (!summary) continue;
         const matches = official ? summary.sourceId === official.sourceId : matchesName(row.entryName, name);
         if (!matches) continue;
-        const reference = await signReference({ ds: collection.id, index: offset + index, sourceId: summary.sourceId || '', name: String(row.entryName || '').slice(0,200) }, user);
+        const reference = await signReference({ provider: 'apify', ds: collection.id, index: offset + index, sourceId: summary.sourceId || '', name: String(row.entryName || '').slice(0,200) }, user);
         items.push({ ...summary, id: summary.sourceId || 'row-' + (offset + index), name: summary.athlete, provider: 'apify', reference });
         if (items.length >= 30) { scanTruncated = index + 1 < rows.length; break; }
       }
@@ -145,6 +178,14 @@ export function createHyroxHandler({ env, fetch: request = globalThis.fetch, now
 
   async function detail(input, user) {
     const ref = await readReference(input.reference, user);
+    if (input.provider && input.provider !== 'auto' && input.provider !== ref.provider) throw new ImportError('A fonte não corresponde à seleção. Faça a busca novamente.');
+    if (ref.provider === 'hyresult') {
+      const result = await fetchHyresult(ref.url, { fetch: request });
+      if (result.sourceId !== ref.sourceId || await resultDigest(result) !== ref.digest) throw new ImportError('Os dados da fonte mudaram. Faça a busca novamente para conferir o resultado atualizado.', 409);
+      result.importedAt = new Date(now()).toISOString();
+      return { provider: 'hyresult', result };
+    }
+    if (!token) throw new ImportError('A busca por nome precisa de uma conta Apify conectada. Faça uma nova consulta usando o link individual oficial.', 503);
     const { value: rows } = await apifyGet('/datasets/' + ref.ds + '/items?format=json&skipHidden=true&skipEmpty=false&offset=' + ref.index + '&limit=1');
     if (!Array.isArray(rows) || rows.length !== 1) throw new ImportError('A coleta mudou. Faça a busca novamente.', 409);
     const summary = apifySummary(rows[0]);
@@ -176,12 +217,15 @@ export function createHyroxHandler({ env, fetch: request = globalThis.fetch, now
       const user = JSON.parse(await limitedText(authResponse, 100000))?.id;
       if (typeof user !== 'string' || !user) return reply({ error: 'Sessão inválida.' }, 401);
       let input;
-      try { input = JSON.parse(await limitedText(req, 8192)); } catch (error) { if (error instanceof ImportError) throw error; throw new ImportError('Solicitação inválida.'); }
+      try { input = JSON.parse(await limitedText(req, 16384)); } catch (error) { if (error instanceof ImportError) throw error; throw new ImportError('Solicitação inválida.'); }
       if (!input || typeof input !== 'object' || Array.isArray(input)) throw new ImportError('Solicitação inválida.');
-      if (input.action === 'status') return reply({ providers: [{ id: 'apify', label: 'Apify · HYROX', configured: !!token }], canStartApify: false });
+      if (input.action === 'status') return reply({ providers: [
+        { id: 'hyresult', label: 'Link oficial · HYRESULT', configured: !!referenceSecret, supports: ['url'] },
+        { id: 'apify', label: 'Apify · HYROX', configured: !!token, supports: ['name', 'url'] },
+      ], canStartApify: false });
       if (!['search', 'detail'].includes(input.action)) throw new ImportError('Ação desconhecida.');
-      if (input.provider && !['auto', 'apify'].includes(input.provider)) throw new ImportError('Essa fonte ainda não está disponível nesta integração.');
-      if (!token) return reply({ error: 'A busca direta está preparada. O responsável pelo app precisa conectar a conta Apify no servidor para ativá-la. Você pode continuar importando o texto do resultado.' }, 503);
+      if (input.provider && !['auto', 'apify', 'hyresult'].includes(input.provider)) throw new ImportError('Essa fonte ainda não está disponível nesta integração.');
+      if (!referenceSecret) return reply({ error: 'A consulta direta ainda precisa ser configurada pelo responsável pelo app. Você pode continuar importando o texto do resultado oficial.' }, 503);
       // Best-effort burst protection; provider quotas remain the hard account-wide limit.
       const time = now(), recent = recentRequests.get(user) || [];
       const active = recent.filter(at => time - at < 60000);
@@ -190,7 +234,8 @@ export function createHyroxHandler({ env, fetch: request = globalThis.fetch, now
       if (recentRequests.size > 2000) for (const [id, times] of recentRequests) if (time - times[times.length - 1] >= 60000) recentRequests.delete(id);
       return reply(input.action === 'search' ? await search(input, user) : await detail(input, user));
     } catch (error) {
-      return reply({ error: error instanceof ImportError ? error.message : 'Não foi possível consultar os resultados. Tente novamente.' }, error instanceof ImportError ? error.status : 500);
+      const expected = error instanceof ImportError || error instanceof HyresultError;
+      return reply({ error: expected ? error.message : 'Não foi possível consultar os resultados. Tente novamente.' }, expected ? error.status : 500);
     }
   };
 }
