@@ -106,17 +106,18 @@ test('shows backend configuration errors and prevents network calls in preview m
   assert.equal(calls, 0);
 });
 
-function renderHarness(invoke) {
+function renderHarness(invoke, options = {}) {
   let slot = 0, slots = [], effects = [], tree, generation = 1, mounted = true;
   const c = context({
     ctxNow: () => ({ gen: generation }), ctxOk: ctx => ctx.gen === generation,
+    setTimeout, parseHyroxText: options.parseHyroxText,
     client: { functions: { invoke } },
     React: { createElement: (type, props, ...children) => ({ type, props: props || {}, children: children.flat(Infinity).filter(value => value !== null && value !== false && value !== undefined) }) },
     useState: initial => { const index = slot++; if (!(index in slots)) slots[index] = typeof initial === 'function' ? initial() : initial; return [slots[index], value => { slots[index] = typeof value === 'function' ? value(slots[index]) : value; }]; },
     useRef: initial => { const index = slot++; if (!(index in slots)) slots[index] = { current: initial }; return slots[index]; },
     useEffect: (callback, deps) => { const index = slot++, previous = slots[index]; if (!previous || deps.some((value, i) => value !== previous.deps[i])) { effects.push(() => { previous?.cleanup?.(); slots[index] = { deps, cleanup: callback() }; }); } }
   });
-  const render = () => { slot = 0; tree = c.HyroxImport({ onSave: () => {}, history: [], contextKey: 'owner1' }); const pending = effects; effects = []; pending.forEach(fn => fn()); return tree; };
+  const render = () => { slot = 0; tree = c.HyroxImport({ onSave: options.onSave || (() => {}), history: options.history || [], contextKey: 'owner1' }); const pending = effects; effects = []; pending.forEach(fn => fn()); return tree; };
   const all = node => typeof node === 'object' && node ? [node, ...node.children.flatMap(all)] : [];
   return { render, all: () => all(tree), invalidate: () => { generation++; }, unmount: () => { if (mounted) { mounted = false; slots.forEach(value => value?.cleanup?.()); } } };
 }
@@ -139,4 +140,77 @@ test('loads provider status only when opened, blocks duplicate search clicks, an
   await flush(); harness.render();
   assert.equal(harness.all().some(node => node.children.includes('STALE NAME')), false);
   harness.unmount();
+});
+
+function pastedResult(harness) {
+  harness.render();
+  harness.all().find(node => node.type === 'button' && node.children.includes('Colar texto')).props.onClick();
+  harness.render();
+  harness.all().find(node => node.type === 'textarea').props.onChange({ target: { value: 'Texto completo do resultado para conferência' } });
+  harness.render();
+  return harness.all().find(node => node.type === 'button' && node.children.includes('Ler resultado'));
+}
+const feedback = harness => harness.all().find(node => /\bhx-feedback\b/.test(node.props.className || ''));
+const saveButton = harness => harness.all().find(node => node.type === 'button' && node.children.includes('Salvar no histórico e abrir'));
+
+test('acknowledges reading and adds to history only after the save callback completes', async () => {
+  let parses = 0, saves = 0, completeSave;
+  const harness = renderHarness(async () => ({ data: {} }), {
+    parseHyroxText: () => { parses++; return sample({ found: 18 }); },
+    onSave: () => { saves++; return new Promise(resolve => { completeSave = resolve; }); }
+  });
+  const read = pastedResult(harness);
+  const reading = read.props.onClick(); read.props.onClick();
+  harness.render();
+  assert.match(feedback(harness).props.className, /progress/);
+  assert.equal(parses, 0);
+  await reading; harness.render();
+  assert.equal(parses, 1);
+  assert.match(feedback(harness).props.className, /success/);
+  const button = saveButton(harness), saving = button.props.onClick(); button.props.onClick();
+  harness.render();
+  assert.equal(saves, 1);
+  assert.match(feedback(harness).props.className, /progress/);
+  assert.equal(harness.all().some(node => node.props.className === 'hx-review'), true);
+  completeSave(); await saving; harness.render();
+  assert.match(feedback(harness).props.className, /success/);
+  assert.equal(harness.all().some(node => node.props.className === 'hx-review'), false);
+  harness.unmount();
+});
+
+test('a rejected save retains the draft and exposes an alert so the user can retry', async () => {
+  const harness = renderHarness(async () => ({ data: {} }), {
+    parseHyroxText: () => sample({ found: 18 }),
+    onSave: async () => { throw new Error('Não foi possível adicionar agora.'); }
+  });
+  await pastedResult(harness).props.onClick(); harness.render();
+  await saveButton(harness).props.onClick(); harness.render();
+  assert.equal(feedback(harness).props.role, 'alert');
+  assert.match(feedback(harness).props.className, /error/);
+  assert.equal(harness.all().some(node => node.props.className === 'hx-review'), true);
+  assert.equal(saveButton(harness).props.disabled, false);
+  harness.unmount();
+});
+
+test('pending text reads cannot expose results after an account change and known duplicates cannot be added again', async () => {
+  let parses = 0;
+  const stale = renderHarness(async () => ({ data: {} }), { parseHyroxText: () => { parses++; return sample({ found: 18 }); } });
+  const reading = pastedResult(stale).props.onClick();
+  stale.invalidate(); await reading; stale.render();
+  assert.equal(parses, 0);
+  assert.equal(stale.all().some(node => node.props.className === 'hx-review'), false);
+  stale.unmount();
+
+  let saves = 0;
+  const duplicate = renderHarness(async () => ({ data: {} }), {
+    parseHyroxText: () => sample({ found: 18 }),
+    history: [{ sourceId: 'hyrox:9:H_TEST:ATHLETE1' }], onSave: () => { saves++; }
+  });
+  await pastedResult(duplicate).props.onClick(); duplicate.render();
+  const button = duplicate.all().find(node => node.type === 'button' && node.children.includes('Já está no histórico'));
+  assert.equal(button.props.disabled, true);
+  assert.match(feedback(duplicate).props.className, /warning/);
+  await button.props.onClick(); duplicate.render();
+  assert.equal(saves, 0);
+  duplicate.unmount();
 });
