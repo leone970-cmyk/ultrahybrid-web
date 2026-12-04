@@ -41,6 +41,7 @@ function harness({ db = dbFixture(), team = teamFixture(), invoke, preview = fal
       const call = { name, body: clone(options.body) }; calls.push(call);
       if (invoke) { const value = await invoke(call, calls.length); if (value !== undefined) return value; }
       if (options.body.action === 'list') return { data: { userId: scope.LS_USER.id, teams: [{ id: team.id, name: team.name, format: team.format, memberCount: team.members.length, capacity: team.capacity }] } };
+      if (options.body.action === 'roster') return { data: { userId: scope.LS_USER.id, teamId: team.id, scope: 'none', candidates: [] } };
       return { data: { userId: scope.LS_USER.id, team: clone(team) } };
     } } },
     React: { Fragment: 'fragment', createElement: (type, attributes, ...children) => ({ type, props: attributes || {}, children: children.flat(Infinity).filter(child => child !== null && child !== false && child !== undefined) }) },
@@ -198,4 +199,75 @@ test('invalid clock input never reaches the plan save callback', async () => {
   await app.form('Salvar estratégia para a equipe').props.onSubmit(event()); app.render();
   assert.equal(writes, 0);
   assert.ok(app.nodes().some(node => node.props.role === 'alert' && app.content(node).includes('Confira')));
+});
+
+test('owner loads linked athletes and adds a selected athlete directly without an invitation', async () => {
+  const team = teamFixture(); team.members = team.members.slice(0, 1);
+  const app = harness({ team, invoke: call => {
+    if (call.body.action === 'roster') return { data: { userId: ids[0], teamId, scope: 'coach_roster', candidates: [{ userId: ids[1], displayName: 'Linked Athlete', alreadyMember: false, canSyncProfile: true }] } };
+    if (call.body.action === 'addMember') {
+      team.members.push({ userId: ids[1], displayName: 'Linked Athlete', performance: performance('individual'), sync: { mode: 'coach', status: 'shared', managedByName: 'Owner Example', sourceKind: 'history' } });
+      return { data: { userId: ids[0], team: clone(team) } };
+    }
+  } });
+  await app.openTeam(); await flush(); app.render();
+  assert.equal(app.calls.filter(call => call.body.action === 'roster').length, 1);
+  assert.equal(app.button('Adicionar à equipe').props.disabled, true);
+  app.change('Atleta já cadastrado', ids[1]);
+  assert.match(app.content(app.render()), /tempos esportivos do cadastro serão sincronizados/);
+  await app.form('Adicionar à equipe').props.onSubmit(event()); app.render();
+  const added = app.calls.find(call => call.body.action === 'addMember').body;
+  assert.deepEqual(added, { action: 'addMember', teamId, userId: ids[1] });
+  assert.equal(app.calls.some(call => ['invite', 'join', 'share'].includes(call.body.action)), false);
+  assert.match(app.content(app.render()), /2\/2 participantes/);
+  assert.match(app.content(app.render()), /Sincronização automática do cadastro/);
+});
+
+test('a peer roster clearly distinguishes direct entry from permission to synchronize another profile', async () => {
+  const team = teamFixture(); team.members = team.members.slice(0, 1);
+  const app = harness({ team, invoke: call => call.body.action === 'roster' ? { data: { userId: ids[0], teamId, scope: 'coach_group', candidates: [{ userId: ids[1], displayName: 'Group Athlete', alreadyMember: false, canSyncProfile: false }] } } : undefined });
+  await app.openTeam(); await flush(); app.render(); app.change('Atleta já cadastrado', ids[1]);
+  assert.match(app.content(app.render()), /poderá ativar a sincronização dos próprios tempos/);
+  assert.equal(app.calls.some(call => call.body.action === 'syncProfile'), false);
+});
+
+test('a pending roster cannot reveal old-account candidate names after an account switch', async () => {
+  const team = teamFixture(); team.members = team.members.slice(0, 1); let resolveRoster;
+  const app = harness({ team, invoke: call => call.body.action === 'roster' ? new Promise(resolve => { resolveRoster = resolve; }) : undefined });
+  await app.openTeam(); assert.equal(typeof resolveRoster, 'function');
+  app.switchAccount(ids[2]); app.render(); await flush(); app.render();
+  resolveRoster({ data: { userId: ids[0], teamId, scope: 'coach_roster', candidates: [{ userId: ids[1], displayName: 'PRIVATE ROSTER NAME', alreadyMember: false, canSyncProfile: true }] } });
+  await flush(); app.render();
+  assert.ok(!app.content(app.render()).includes('PRIVATE ROSTER NAME'));
+  assert.ok(!app.nodes().some(node => node.type === 'select' && node.props.value === ids[1]));
+});
+
+test('self synchronization is enabled explicitly and can be withdrawn without selecting a race manually', async () => {
+  const team = teamFixture(); team.members[0].sync = { mode: 'off', status: 'paused' };
+  const app = harness({ team, invoke: call => {
+    if (call.body.action === 'syncProfile') {
+      team.members[0].sync = { mode: 'self', status: 'shared', sourceKind: 'history' };
+      team.members[0].performance = performance('individual');
+      return { data: { userId: ids[0], team: clone(team) } };
+    }
+    if (call.body.action === 'unshare') {
+      team.members[0].sync = { mode: 'off', status: 'paused' }; team.members[0].performance = null;
+      return { data: { userId: ids[0], team: clone(team) } };
+    }
+  } });
+  await app.openTeam(); assert.equal(app.calls.some(call => call.body.action === 'syncProfile'), false);
+  await app.button('Sincronizar meus tempos do app').props.onClick(); app.render();
+  assert.deepEqual(app.calls.find(call => call.body.action === 'syncProfile').body, { action: 'syncProfile', teamId, enabled: true, consent: true });
+  await app.button('Parar de compartilhar meu resumo').props.onClick(); app.render();
+  assert.match(app.content(app.render()), /Compartilhamento pausado/);
+  assert.equal(app.calls.filter(call => call.body.action === 'syncProfile').length, 1);
+  assert.ok(app.button('Sincronizar meus tempos do app'));
+});
+
+test('ordinary participants never request the owner-only roster', async () => {
+  const team = teamFixture(); team.ownerId = ids[1]; team.capacity = 4; team.format = 'relay';
+  const app = harness({ team }); await app.openTeam(); await flush(); app.render();
+  assert.equal(app.calls.some(call => call.body.action === 'roster'), false);
+  assert.ok(!app.content(app.render()).includes('Adicionar da minha equipe no app'));
+  assert.ok(app.button('Sincronizar meus tempos do app'));
 });

@@ -82,12 +82,13 @@ function HyroxTeams({ db, contextKey = "" }) {
   const [busy, setBusy] = useState(""), [message, setMessage] = useState(""), [tone, setTone] = useState("info");
   const [name, setName] = useState(""), [format, setFormat] = useState("doubles"), [displayName, setDisplayName] = useState(String(db.alunos?.[0]?.nome || "").slice(0, 80)), [code, setCode] = useState("");
   const [invitation, setInvitation] = useState(null), [source, setSource] = useState(history.find(row => /^Individual /.test(row.category))?.id || "manual");
+  const [roster, setRoster] = useState(null), [selectedMember, setSelectedMember] = useState("");
   const [manual, setManual] = useState({ category: "Individual Open", pace: "", stations: {} }), [sharedContext, setSharedContext] = useState(""), [consent, setConsent] = useState(false);
   const [comparable, setComparable] = useState(false), [suggestions, setSuggestions] = useState(null), [editor, setEditor] = useState(null), [confirmation, setConfirmation] = useState(null);
   const mounted = useRef(true), pending = useRef(false), serial = useRef(0), owner = useRef(contextKey), consentAccepted = useRef(null);
   owner.current = contextKey;
   const announce = (text, type = "info") => { setMessage(text); setTone(type); };
-  const resetTeamTools = () => { setInvitation(null); setSuggestions(null); setEditor(null); setConfirmation(null); setComparable(false); setConsent(false); };
+  const resetTeamTools = () => { setInvitation(null); setRoster(null); setSelectedMember(""); setSuggestions(null); setEditor(null); setConfirmation(null); setComparable(false); setConsent(false); };
   const run = async (action, input = {}, success = "") => {
     if (pending.current) return null;
     const request = ++serial.current, session = ctxNow(), context = contextKey;
@@ -98,6 +99,7 @@ function HyroxTeams({ db, contextKey = "" }) {
       if (response.userId && response.userId !== LS_USER.id) throw new Error("A conta mudou. Abra novamente a equipe.");
       if (response.userId) setUserId(response.userId);
       if (Array.isArray(response.teams)) setTeams(response.teams);
+      if (action === "roster" && response.teamId === input.teamId && Array.isArray(response.candidates)) setRoster(response);
       if (response.team) {
         setTeam(response.team);
         setTeams(old => [{ id: response.team.id, name: response.team.name, format: response.team.format, memberCount: response.team.members.length, capacity: response.team.capacity }, ...old.filter(item => item.id !== response.team.id)]);
@@ -151,6 +153,19 @@ function HyroxTeams({ db, contextKey = "" }) {
     performance.officialTotalSec != null && h("p", { className: "tool-note small" }, "Total oficial: " + hxTeamClock(performance.officialTotalSec), performance.penaltySec != null ? " · Penalidades: " + hxTeamClock(performance.penaltySec) + " · Sem penalidades: " + hxTeamClock(performance.officialTotalSec - performance.penaltySec) : " · Penalidades não informadas"),
     performance.context && h("p", { className: "tool-note small" }, performance.context));
   const isOwner = team?.ownerId === userId;
+  useEffect(() => {
+    if (!opened || !own || !team || !isOwner || team.members.length >= team.capacity) return;
+    setRoster(null); setSelectedMember("");
+    run("roster", { teamId: team.id });
+  }, [contextKey, opened, own, team?.id, team?.members.length, isOwner]);
+  const candidates = (roster?.candidates || []).filter(candidate => !candidate.alreadyMember && !team?.members.some(member => member.userId === candidate.userId));
+  const chosenMember = candidates.find(candidate => candidate.userId === selectedMember);
+  const addExistingMember = async event => {
+    event.preventDefault();
+    if (!chosenMember || !team || !isOwner) return;
+    const result = await run("addMember", { teamId: team.id, userId: chosenMember.userId }, chosenMember.canSyncProfile ? "Participante adicionado ✓. Os tempos esportivos disponíveis no cadastro foram vinculados à equipe." : "Participante adicionado ✓. A equipe já aparece na conta dessa pessoa, onde ela pode sincronizar os próprios tempos.");
+    if (result) { setSelectedMember(""); setInvitation(null); }
+  };
   const doConfirmation = async () => {
     const next = confirmation; setConfirmation(null);
     const response = await run(next.action, { teamId: team.id, ...(next.userId ? { userId: next.userId } : {}), ...(next.action === "deletePlan" ? { id: next.id, version: next.version } : {}) }, next.action === "leave" ? "Você saiu da equipe." : next.action === "deletePlan" ? "Estratégia removida." : "Participante removido. Os convites anteriores foram cancelados.");
@@ -165,7 +180,7 @@ function HyroxTeams({ db, contextKey = "" }) {
       !team ? h(React.Fragment, null,
         teams.length > 0 && h("ul", { className: "hx-result-list" }, teams.map(item => h("li", { key: item.id }, h("div", null, h("strong", null, item.name), h("span", null, (item.format === "relay" ? "Quarteto" : "Dupla") + " · " + item.memberCount + "/" + item.capacity + " participantes")), h("button", { className: "race-button secondary", disabled: !!busy, onClick: () => openTeam(item.id) }, "Abrir equipe")))),
         h("label", { className: "tool-field" }, "Seu nome para a equipe", h("input", { value: displayName, maxLength: 80, onChange: event => setDisplayName(event.target.value) })),
-        h("details", null, h("summary", null, "Criar equipe"), h("form", { onSubmit: async event => { event.preventDefault(); resetTeamTools(); await run("create", { name, format, displayName }, "Equipe criada. Gere um convite para cada participante."); } },
+        h("details", null, h("summary", null, "Criar equipe"), h("form", { onSubmit: async event => { event.preventDefault(); resetTeamTools(); await run("create", { name, format, displayName }, "Equipe criada. Adicione os atletas já cadastrados ou use um convite para alguém de fora."); } },
           h("label", { className: "tool-field" }, "Nome da equipe", h("input", { required: true, maxLength: 80, value: name, onChange: event => setName(event.target.value), placeholder: "Nome da dupla ou quarteto" })),
           h("label", { className: "tool-field" }, "Formato", h("select", { value: format, onChange: event => setFormat(event.target.value) }, h("option", { value: "doubles" }, "Dupla — 2 pessoas"), h("option", { value: "relay" }, "Quarteto — 4 pessoas"))),
           h("button", { className: "race-button", disabled: !!busy || !displayName.trim(), type: "submit" }, "Criar equipe"))),
@@ -174,13 +189,33 @@ function HyroxTeams({ db, contextKey = "" }) {
           h("p", { className: "tool-note small" }, "Entrar permite ver os resumos e estratégias da equipe. Seus tempos só aparecem após você escolher e compartilhar um resumo."),
           h("button", { className: "race-button", type: "submit", disabled: !!busy || !code.trim() || !displayName.trim() }, "Aceitar convite")))) : h(React.Fragment, null,
         h("h4", null, team.name), h("p", { className: "tool-note small" }, (team.format === "relay" ? "Quarteto" : "Dupla") + " · " + team.members.length + "/" + team.capacity + " participantes"),
-        isOwner && h("div", { className: "hx-team-actions" },
+        isOwner && h("section", { className: "hx-team-roster" },
+          h("h5", null, "Adicionar da minha equipe no app"),
+          team.members.length >= team.capacity ? h("p", { className: "tool-note small" }, "A equipe está completa.") : h(React.Fragment, null,
+            h("p", { className: "tool-note small" }, "Escolha uma pessoa já vinculada a você no cadastro do app. Ela entra diretamente, sem receber ou copiar um código."),
+            busy === "roster" && h("p", { className: "tool-note small", role: "status" }, "Buscando os atletas da sua equipe…"),
+            roster && candidates.length === 0 && h("p", { className: "tool-note small" }, roster.scope === "none" ? "Ainda não há um grupo cadastrado que permita adicionar colegas por este perfil. Confira os vínculos da equipe no painel do coach." : "Todos os atletas disponíveis já estão nesta equipe ou não há outros cadastros vinculados."),
+            candidates.length > 0 && h("form", { onSubmit: addExistingMember },
+              h("label", { className: "tool-field" }, "Atleta já cadastrado", h("select", { value: chosenMember ? selectedMember : "", disabled: !!busy, onChange: event => setSelectedMember(event.target.value) },
+                h("option", { value: "" }, "Escolher atleta da equipe"), candidates.map(candidate => h("option", { key: candidate.userId, value: candidate.userId }, candidate.displayName)))),
+              chosenMember && h("p", { className: "tool-note small" }, chosenMember.canSyncProfile ? "Os tempos esportivos do cadastro serão sincronizados. A pessoa pode pausar esse compartilhamento na própria conta." : "A equipe aparecerá na conta da pessoa. Ela poderá ativar a sincronização dos próprios tempos; nenhum histórico privado será copiado."),
+              h("button", { type: "submit", className: "race-button", disabled: !!busy || !chosenMember }, busy === "addMember" ? "Adicionando…" : "Adicionar à equipe")),
+            h("button", { type: "button", className: "text-toggle", disabled: !!busy, onClick: () => run("roster", { teamId: team.id }, "Cadastros da equipe atualizados.") }, "Atualizar lista de atletas"))),
+        isOwner && h("details", { className: "hx-team-external" }, h("summary", null, "Convidar alguém de fora"),
+          h("p", { className: "tool-note small" }, "O código serve para uma pessoa que ainda não está vinculada à sua equipe no app. Ao aceitar na própria conta, ela entra nesta dupla ou quarteto."),
+          h("div", { className: "hx-team-actions" },
           h("button", { className: "race-button secondary", type: "button", disabled: !!busy || team.members.length >= team.capacity, onClick: async () => { const result = await run("invite", { teamId: team.id }, "Convite gerado. Ele vale por 7 dias e aceita uma pessoa."); if (result) setInvitation(result); } }, "Gerar convite"),
           h("button", { className: "text-toggle", type: "button", disabled: !!busy, onClick: async () => { if (await run("revokeInvites", { teamId: team.id }, "Convites pendentes cancelados.")) setInvitation(null); } }, "Cancelar convites pendentes")),
-        invitation && h("div", { className: "hx-team-invite" }, h("label", { className: "tool-field" }, "Código para enviar ao participante", h("input", { readOnly: true, value: invitation.code, onFocus: event => event.target.select() })), h("button", { type: "button", className: "race-button secondary", onClick: async () => { try { await navigator.clipboard.writeText(invitation.code); announce("Convite copiado ✓. Envie à pessoa que vai participar.", "success"); } catch { announce("Selecione o código e use Copiar no seu dispositivo."); } } }, "Copiar convite")),
+          invitation && h("div", { className: "hx-team-invite" }, h("label", { className: "tool-field" }, "Código para enviar ao participante", h("input", { readOnly: true, value: invitation.code, onFocus: event => event.target.select() })), h("button", { type: "button", className: "race-button secondary", onClick: async () => { try { await navigator.clipboard.writeText(invitation.code); announce("Convite copiado ✓. Envie à pessoa que vai participar.", "success"); } catch { announce("Selecione o código e use Copiar no seu dispositivo."); } } }, "Copiar convite"))),
         h("div", { className: "hx-team-members" }, team.members.map(member => h("article", { key: member.userId, className: "hx-team-member" },
-          h("h5", null, member.displayName, member.userId === userId ? " · você" : ""), member.performance ? summary(member.performance) : h("p", { className: "tool-note small" }, "Ainda não compartilhou um resumo de desempenho."),
+          h("h5", null, member.displayName, member.userId === userId ? " · você" : ""),
+          ["self", "coach"].includes(member.sync?.mode) && h("p", { className: "tool-note small" }, "Sincronização automática do cadastro", member.sync.mode === "coach" && member.sync.managedByName ? " · vinculada por " + member.sync.managedByName : "", member.sync.sourceKind === "history" ? " · resultado individual" : member.sync.sourceKind === "registered" ? " · tempos registrados" : ""),
+          member.performance ? summary(member.performance) : h("p", { className: "tool-note small" }, ["self", "coach"].includes(member.sync?.mode) ? "Nenhuma referência individual válida está disponível no cadastro. Os tempos aparecerão após serem registrados." : member.sync?.mode === "off" ? "Compartilhamento pausado por esta pessoa." : "Ainda não compartilhou um resumo de desempenho."),
+          member.userId === userId && !["self", "coach"].includes(member.sync?.mode) && h("div", { className: "hx-team-self-sync" },
+            h("p", { className: "tool-note small" }, "Sincronize sua prova individual mais recente ou os tempos registrados no app. As atualizações aparecem para a equipe quando ela é aberta; você pode parar de compartilhar quando quiser."),
+            h("button", { className: "race-button secondary", type: "button", disabled: !!busy, onClick: () => run("syncProfile", { teamId: team.id, enabled: true, consent: true }, "Sincronização ativada ✓. Seus tempos esportivos disponíveis serão atualizados para esta equipe.") }, "Sincronizar meus tempos do app")),
           member.userId === userId && member.performance && h("button", { className: "text-toggle", type: "button", disabled: !!busy, onClick: () => run("unshare", { teamId: team.id }, "Seu resumo deixou de ser compartilhado com a equipe.") }, "Parar de compartilhar meu resumo"),
+          member.userId === userId && !member.performance && ["self", "coach"].includes(member.sync?.mode) && h("button", { className: "text-toggle", type: "button", disabled: !!busy, onClick: () => run("syncProfile", { teamId: team.id, enabled: false }, "Sincronização pausada. Seu resumo deixou de ser compartilhado.") }, "Pausar sincronização"),
           isOwner && member.userId !== userId && h("button", { className: "text-toggle", type: "button", disabled: !!busy, onClick: () => setConfirmation({ action: "removeMember", userId: member.userId, teamId: team.id, text: "Remover " + member.displayName + " da equipe? Essa pessoa perderá o acesso e os convites pendentes serão cancelados." }) }, "Remover participante")))),
         h("details", null, h("summary", null, "Compartilhar meus tempos"), h("form", { onSubmit: share },
           h("label", { className: "tool-field" }, "Resumo que quero compartilhar", h("select", { value: source, onChange: event => { setSource(event.target.value); setConsent(false); } }, h("option", { value: "manual" }, "Informar referências individuais"), history.map(record => h("option", { key: record.id, value: record.id }, record.name + " · " + record.category)))),

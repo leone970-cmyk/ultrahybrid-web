@@ -98,7 +98,8 @@ export function normalizeStrategy(raw, { format, memberIds } = {}) {
 export function normalizeTeamAction(raw) {
   const fields = {
     list: ['action'], create: ['action', 'name', 'format', 'displayName'], join: ['action', 'code', 'displayName'],
-    detail: ['action', 'teamId'], invite: ['action', 'teamId'], revokeInvites: ['action', 'teamId'], leave: ['action', 'teamId'],
+    detail: ['action', 'teamId'], roster: ['action', 'teamId'], addMember: ['action', 'teamId', 'userId'], syncProfile: ['action', 'teamId', 'enabled', 'consent'],
+    invite: ['action', 'teamId'], revokeInvites: ['action', 'teamId'], leave: ['action', 'teamId'],
     removeMember: ['action', 'teamId', 'userId'], share: ['action', 'teamId', 'consent', 'performance'], unshare: ['action', 'teamId'],
     plan: ['action', 'teamId', 'id', 'version', 'dataVersion', 'title', 'strategy'], deletePlan: ['action', 'teamId', 'id', 'version']
   };
@@ -119,7 +120,14 @@ export function normalizeTeamAction(raw) {
     if (raw.consent !== true) throw new TeamError('Confirme quais dados deseja compartilhar com a equipe.');
     Object.assign(result, { consent: true, performance: normalizePerformance(raw.performance) });
   }
-  if (raw.action === 'removeMember') result.userId = uuid(raw.userId);
+  if (raw.action === 'removeMember' || raw.action === 'addMember') result.userId = uuid(raw.userId);
+  if (raw.action === 'syncProfile') {
+    if (typeof raw.enabled !== 'boolean') throw new TeamError('Informe se deseja sincronizar seu resumo.');
+    if (raw.enabled && raw.consent !== true) throw new TeamError('Confirme a sincronização dos seus tempos esportivos com a equipe.');
+    result.enabled = raw.enabled;
+    if (raw.enabled) result.consent = true;
+    else if (raw.consent != null && typeof raw.consent !== 'boolean') throw new TeamError('Consentimento inválido.');
+  }
   if (raw.action === 'plan') {
     Object.assign(result, { dataVersion: version(raw.dataVersion), title: text(raw.title, 80, 'Título da estratégia', true), strategy: normalizeStrategy(raw.strategy) });
     if (raw.id != null) Object.assign(result, { id: uuid(raw.id), version: version(raw.version) });

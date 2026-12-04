@@ -27,3 +27,28 @@ export function hyresultHtml(props = hyresultProps()) {
     + [stream.slice(0, middle), stream.slice(middle)].map(chunk => `<script>self.__next_f.push(${JSON.stringify([1, chunk])})</script>`).join('')
     + '</body></html>';
 }
+
+export const publicProfile = { name: 'Runner Example', slug: 'runner-example', url: 'https://www.hyresult.com/athlete/runner-example' };
+
+export function hyresultSearchHtml(query = 'Runner Example', profiles = [
+  { name: 'Run Example', url: 'https://www.hyresult.com/athlete/run-example' }, publicProfile,
+]) {
+  const document = { '@context': 'https://schema.org', '@type': 'WebPage',
+    url: `https://www.hyresult.com/search?q=${encodeURIComponent(query)}`,
+    mainEntity: { '@type': 'ItemList', itemListElement: profiles.map((profile, index) => ({ '@type': 'ListItem', position: index + 1, name: profile.name, url: profile.url })) } };
+  return '<!doctype html><html><script type="application/ld+json">' + JSON.stringify(document).replace(/</g, '\\u003c') + '</script></html>';
+}
+
+export function hyresultProfileProps(profile = publicProfile) {
+  return [
+    { type: 'athlete', name: profile.name, slug: profile.slug, races: 1, level: 'OPEN' },
+    { slug: profile.slug, upcoming: [], refreshIntervalMs: 10000, races: [{
+      idp: 'RESULT_TEST', athlete_name: profile.name, name: `${profile.name}, Partner Example`,
+      division: 'HYROX DOUBLES', gender: 'MIXED', season: 8, date_start: '2026-04-25',
+      location: 'Example', event_slug: 's8-2026-example', agegroup: '30-34', t_total: 4247, rank: 43, rank_ag: 16,
+      t_rx: 285, // Auxiliary profile value; detail must still read the 279-second timing card.
+      team: [{ idp: 'RESULT_TEST', name: profile.name, slug: profile.slug, nation: 'BRA' },
+        { idp: 'RESULT_TEST', name: 'Partner Example', slug: 'partner-example', nation: 'BRA' }],
+    }] },
+  ];
+}

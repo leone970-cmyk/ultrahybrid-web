@@ -36,6 +36,9 @@ test('HYROX team authorization and constraints in isolated local PostgreSQL', { 
     create schema extensions;
     create extension pgcrypto with schema extensions;
     create table auth.users(id uuid primary key, is_anonymous boolean not null default false);
+    create table public.profiles(id uuid primary key references auth.users(id) on delete cascade, name text not null, role text not null);
+    create table public.athlete_data(id uuid primary key references public.profiles(id) on delete cascade, coach_id uuid not null references public.profiles(id), name text not null, payload jsonb not null default '{}', version integer not null default 0);
+    create table public.coach_groups(id uuid primary key default gen_random_uuid(), coach_id uuid not null references public.profiles(id) on delete cascade, name text not null, members uuid[] not null default '{}');
     create function auth.uid() returns uuid language sql stable as $$
       select nullif(current_setting('request.jwt.claims', true)::jsonb->>'sub','')::uuid
     $$;
@@ -62,7 +65,7 @@ test('HYROX team authorization and constraints in isolated local PostgreSQL', { 
 
   await t.test('private tables have RLS and only the authenticated dispatcher is callable', async () => {
     const tables = await admin("select relname,relrowsecurity from pg_class c join pg_namespace n on n.oid=c.relnamespace where n.nspname='hyrox_private' and c.relkind='r'");
-    assert.equal(tables.rows.length, 4);
+    assert.equal(tables.rows.length, 5);
     assert.ok(tables.rows.every(row => row.relrowsecurity));
     const grants = await admin("select has_function_privilege('anon','public.hyrox_team_action(jsonb)','execute') as anonymous,has_function_privilege('authenticated','public.hyrox_team_action(jsonb)','execute') as caller,has_function_privilege('authenticated','hyrox_private.clean_performance(jsonb)','execute') as helper,has_table_privilege('authenticated','hyrox_private.members','select') as direct_read");
     assert.deepEqual(grants.rows[0], { anonymous: false, caller: true, helper: false, direct_read: false });

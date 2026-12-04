@@ -2,12 +2,13 @@
 
 ## O que foi implementado
 
-O formulário **Importar resultado da HYROX** permite buscar por nome ou pelo link individual oficial, escolher a prova, conferir os tempos e salvar no histórico. A leitura de texto colado continua disponível. Há confirmação visível durante a busca, após a leitura e depois que o salvamento termina; erros preservam o rascunho para nova tentativa.
+O formulário **Importar resultado da HYROX** preenche o nome do perfil e busca automaticamente ao abrir a seção, depois de verificar a conexão. Também permite pesquisar outro nome ou colar o link individual oficial. A pessoa escolhe a prova, confere os tempos e salva no histórico. Resultados já salvos podem ser abertos diretamente. A leitura de texto colado continua disponível. Há confirmação visível durante a busca, após a leitura e depois que o salvamento termina; erros preservam o rascunho para nova tentativa.
 
-A função Supabase `hyrox-results` autentica a sessão e usa dois caminhos:
+A função Supabase `hyrox-results` autentica a sessão e oferece estes caminhos:
 
 - **Link oficial:** consulta pública direta no HYRESULT, com o identificador da página oficial. Confere temporada, evento e resultado antes de aceitar os dados. Aceita tanto `/season-8/` quanto `/season-8/index.php`, incluindo os parâmetros extras de navegação. Esse caminho funciona sem uma coleta Apify.
-- **Nome:** procura em uma coleta existente do ator Apify `maximedupre/hyrox-race-results` (ID `h6rO9Y744eNYMv0WT`). A adaptação segue o contrato público do build `2.0.1`. Se não houver coleta, orienta a colar o link oficial.
+- **Nome, fonte Automática:** lê a pesquisa pública do HYRESULT e os perfis publicados que correspondem ao nome. Não exige coleta Apify. Confere nome e vínculo do atleta a cada resultado; ao abrir a seleção, deriva o link oficial da identidade publicada e confere a prova. Homônimos permanecem para escolha explícita.
+- **Apify, opção avançada:** procura em uma coleta existente do ator `maximedupre/hyrox-race-results` (ID `h6rO9Y744eNYMv0WT`). A adaptação segue o contrato público do build `2.0.1`. Essa opção continua limitada aos dados coletados na conta.
 
 As consultas são somente de leitura: não iniciam coletas pagas nem criam assinaturas. O usuário salva o resultado pelo fluxo de histórico do aplicativo. A leitura do HYRESULT usa origem fixa, não executa JavaScript da página e não encaminha credenciais do usuário ou do Apify.
 
@@ -19,7 +20,7 @@ No projeto `yijsgmunsqlqnvbincsy`, configure os segredos de Edge Functions:
 
 | Segredo | Necessidade | Valor |
 | --- | --- | --- |
-| `APIFY_TOKEN` | Para a busca Apify | Token da conta Apify que contém a coleta. Nunca colocar em `config.js`, no HTML, em commits ou no chat. Também serve como fallback do segredo de assinatura das referências. |
+| `APIFY_TOKEN` | Para a opção Apify | Token da conta Apify que contém a coleta. Nunca colocar em `config.js`, no HTML, em commits ou no chat. Também serve como fallback do segredo de assinatura das referências. |
 | `HYROX_REFERENCE_SECRET` | Recomendado; obrigatório para leitura direta se não houver `APIFY_TOKEN` | Segredo estável, somente no servidor, para assinar a seleção de resultados. Não é enviado às fontes consultadas. |
 | `APIFY_HYROX_DATASET_ID` | Opcional | ID de uma coleta específica desse ator, contendo resultados HYROX. Se ausente, a função consulta a última execução `SUCCEEDED` desse ator na conta conectada. |
 | `APIFY_HYROX_MAX_SCAN` | Opcional | Máximo de linhas lidas em uma busca; padrão 5.000, intervalo 100–20.000. Não é teto de cobrança de uma execução. |
@@ -60,7 +61,7 @@ O preço anunciado e retornado pela API de metadados em 04/12/2026 é **US$ 0,00
 - Total, Roxzone, corridas, estações, penalidades e bônus são campos separados. Tempos ausentes e data ausente permanecem vazios para conferência; não se inventa um total ou uma Roxzone pela diferença.
 - DNF, desclassificação e resultados sem situação conhecida não podem ser importados como provas concluídas.
 - A referência de seleção é assinada, vinculada ao usuário autenticado e expira em uma hora. O cliente não pode selecionar um dataset arbitrário.
-- A busca informa que cobre a coleta disponível. Uma ausência não é apresentada como prova de inexistência do resultado oficial.
+- A busca pública informa que cobre os perfis encontrados, e a busca Apify informa que cobre a coleta disponível. Uma ausência não é apresentada como prova de inexistência do resultado oficial.
 - A paginação conserva entradas vazias (`skipEmpty=false`), para que a linha selecionada continue correspondendo ao detalhe consultado.
 
 ## API do aplicativo
@@ -73,7 +74,9 @@ Todas as ações usam `POST /functions/v1/hyrox-results` com sessão Supabase v�
 | `search` | `{action:"search",provider:"auto",name:"Leone William"}` ou `url` oficial | Lista limitada de correspondências e referências assinadas. |
 | `detail` | `{action:"detail",provider:"apify",reference:"..."}` ou `provider:"hyresult"` com sua referência | Rascunho para a conferência no aplicativo. |
 
-Não há ação de execução paga nem sincronização periódica nesta versão.
+Não há ação de execução paga. A busca inicial do perfil ocorre ao abrir a seção; ela não salva uma prova sem conferência e não executa continuamente com o app fechado. Para nomes, a fonte automática usa HYRESULT. Apify permanece acessível em **Opções da busca**.
+
+O fluxo por nome faz no máximo seis GETs públicos (pesquisa e até cinco perfis), retorna até 30 resultados e tem orçamento global de 24 segundos. Cada GET tem limite de 12 segundos e 2 MB. Não deduz URLs de perfil a partir do nome: usa somente endereços publicados. Nenhuma página recebe tokens do app. A referência de seleção continua assinada e vinculada à sessão. Resultados de perfil são resumos; os splits são conferidos na página individual do resultado.
 
 ## Verificação e limites
 
@@ -83,11 +86,13 @@ Execute os testes locais com:
 node --test tests/hyrox-normalize.test.mjs tests/hyrox-handler.test.mjs tests/hyrox-import.test.cjs
 ```
 
-Os testes usam respostas controladas para verificar tempos, campos ausentes, autenticação, CORS, referências, seleção, duplicados e falhas. Eles não são uma execução real do ator. A busca por nome depende de token configurado, coleta da prova e sessão válida do aplicativo. Não inserir resultados de teste no histórico real.
+Os testes usam respostas controladas para verificar tempos, campos ausentes, autenticação, CORS, referências, seleção, duplicados e falhas. Eles não são uma execução real do ator. Somente a opção Apify depende de uma coleta da prova. Os dois caminhos exigem sessão válida do aplicativo. Não inserir resultados de teste no histórico real.
 
 Além dos testes, o adaptador direto foi executado contra os resultados públicos de São Paulo 2026 e Rio de Janeiro 2025. O teste de São Paulo incluiu exatamente o endereço longo com `index.php` enviado pelo atleta. A Edge Function `hyrox-results` foi publicada como versão 5 em 04/12/2026; o reparo do caminho consta no commit `325853a6ac4ce61b5182d4d57e3f08034fd76020`.
 
-Limites: o HYRESULT é uma fonte independente; disponibilidade e formato público podem mudar. A função recusa identidade ambígua ou dados malformados e mantém o fluxo de texto para conferência. A busca por nome continua limitada à coleta disponível e não é uma varredura de todas as provas.
+A busca pública por nome foi publicada na **versão 6** em 04/12/2026. O teste real de “Leone William” encontrou as três provas do perfil, e a seleção de Rio preservou total oficial 1:10:47, penalidade 3:00 e tempo de análise 1:07:47. Os testes de UI também verificam consulta automática uma vez, troca de perfil durante a requisição e navegação para um resultado já salvo.
+
+Limites: o HYRESULT é uma fonte independente; disponibilidade e formato público podem mudar. A função recusa identidade ambígua ou dados malformados e mantém o fluxo de texto para conferência. A busca por nome não é uma varredura de todas as provas: cobre os perfis publicados encontrados na consulta, com limites explícitos. A opção Apify cobre somente sua coleta.
 
 ## Outras fontes avaliadas
 

@@ -475,3 +475,324 @@ grant execute on function public.hyrox_team_action(jsonb) to authenticated;
 comment on function public.hyrox_team_action(jsonb) is 'Authenticated HYROX team operations; identity is auth.uid(), explicit snapshots only.';
 comment on table hyrox_private.members is 'Only performance snapshots explicitly shared by their authenticated owner; never an athlete_data payload.';
 comment on column hyrox_private.invites.token_hash is 'SHA-256 of a random 128-bit single-use invite, valid for seven days. Plaintext is never persisted.';
+
+-- BEGIN HYROX ROSTER V2 UPGRADE
+-- Apply only this section to a project already at migration 20261204215910.
+-- The complete file remains executable for an empty local test database.
+-- Existing public tables and their policies are not altered.
+
+alter table hyrox_private.members
+  add column sync_mode text not null default 'pending' check (sync_mode in ('manual','self','coach','pending','off')),
+  add column sync_status text not null default 'pending' check (sync_status in ('shared','pending','paused','unavailable')),
+  add column sync_manager_id uuid references auth.users(id) on delete set null,
+  add column sync_source_version integer,
+  add column sync_source_kind text check (sync_source_kind in ('history','registered')),
+  add column sync_record_id text;
+create index hyrox_members_sync_manager on hyrox_private.members(sync_manager_id) where sync_manager_id is not null;
+
+create table hyrox_private.profile_sync_preferences (
+  team_id uuid not null references hyrox_private.teams(id) on delete cascade,
+  user_id uuid not null references auth.users(id) on delete cascade,
+  disabled boolean not null default false,
+  primary key(team_id,user_id)
+);
+create index hyrox_profile_sync_user on hyrox_private.profile_sync_preferences(user_id);
+alter table hyrox_private.profile_sync_preferences enable row level security;
+revoke all on hyrox_private.profile_sync_preferences from public,anon,authenticated;
+
+create or replace function hyrox_private.touch_member_team()
+returns trigger language plpgsql security invoker set search_path='' as $$
+begin
+  -- Private-profile version changes are not changes to the shared sports data.
+  if tg_op='UPDATE' then
+    if new.team_id is not distinct from old.team_id and new.user_id is not distinct from old.user_id
+       and new.display_name is not distinct from old.display_name and new.performance is not distinct from old.performance then return null; end if;
+  end if;
+  update hyrox_private.teams set data_version=data_version+1,updated_at=now() where id=coalesce(new.team_id,old.team_id);
+  return null;
+end;
+$$;
+
+-- Metadata backfill after installing the material-change trigger: existing
+-- shared summaries and plan dataVersion values remain unchanged on upgrade.
+update hyrox_private.members set sync_mode='manual',sync_status='shared' where performance is not null;
+
+create function hyrox_private.profile_text(p_value jsonb,p_max integer)
+returns text language sql immutable security invoker set search_path='' as $$
+  select case when jsonb_typeof(p_value)='string' then left(btrim(regexp_replace(p_value#>>'{}','[[:cntrl:]]','','g')),p_max) else '' end;
+$$;
+
+create function hyrox_private.profile_number(p_value jsonb,p_min numeric,p_max numeric)
+returns numeric language plpgsql immutable security invoker set search_path='' as $$
+declare v numeric;
+begin
+  if jsonb_typeof(p_value) is distinct from 'number' then return null; end if;
+  v:=(p_value#>>'{}')::numeric;
+  if v<p_min or v>p_max then return null; end if;
+  return round(v,3);
+end;
+$$;
+
+create function hyrox_private.profile_total(p_value jsonb)
+returns numeric language plpgsql immutable security invoker set search_path='' as $$
+declare s text; parts text[]; v numeric;
+begin
+  if jsonb_typeof(p_value)='number' then return hyrox_private.profile_number(p_value,0.001,86400); end if;
+  s:=hyrox_private.profile_text(p_value,20);
+  if s !~ '^[0-9]{1,4}:[0-5][0-9](:[0-5][0-9])?$' then return null; end if;
+  parts:=string_to_array(s,':');
+  v:=case when cardinality(parts)=3 then parts[1]::numeric*3600+parts[2]::numeric*60+parts[3]::numeric else parts[1]::numeric*60+parts[2]::numeric end;
+  if v<=0 or v>86400 then return null; end if;
+  return v;
+end;
+$$;
+
+create function hyrox_private.profile_snapshot(p_payload jsonb)
+returns jsonb language plpgsql immutable security invoker set search_path='' as $$
+declare
+  keys constant text[]:=array['ski','sled_push','sled_pull','burpee','row','farmers','lunge','wallball'];
+  history jsonb; item jsonb; splits jsonb; stations jsonb; key text; value numeric; runs numeric; pace numeric;
+  filled integer; complete_runs boolean; official numeric; penalty numeric; day text; result jsonb; registered boolean;
+begin
+  history:=case when jsonb_typeof(p_payload#>'{hyrox,_history}')='array' then p_payload#>'{hyrox,_history}' else '[]'::jsonb end;
+  -- Only explicit individual results that were not excluded from estimates.
+  -- Names, contact information, notes, recovery and health are never projected.
+  for item,registered in
+    select candidate,is_registered from (
+      select candidate,false as is_registered,0 as priority from (
+        select entry.value as candidate from jsonb_array_elements(history) entry
+        where jsonb_typeof(entry.value)='object' and entry.value->>'category' in ('Individual Open','Individual Pro')
+          and entry.value->'excludeFromEstimate' is distinct from 'true'::jsonb
+        order by entry.value->>'date' desc nulls last,entry.value->>'id' desc nulls last limit 500
+      ) recent
+      union all select coalesce(p_payload->'hyrox','{}'::jsonb),true,1
+    ) sources order by priority,candidate->>'date' desc nulls last,candidate->>'id' desc nulls last
+  loop
+    splits:=case when registered then item else item->'splits' end;
+    if jsonb_typeof(splits) is distinct from 'object' then continue; end if;
+    day:=case when registered then '' else hyrox_private.profile_text(item->'date',10) end;
+    if not registered then
+      if day !~ '^[0-9]{4}-[0-9]{2}-[0-9]{2}$' then continue; end if;
+      begin
+        if to_char(day::date,'YYYY-MM-DD')<>day then continue; end if;
+      exception when invalid_datetime_format or datetime_field_overflow then continue; end;
+    end if;
+    stations:='{}'::jsonb; filled:=0; runs:=0; complete_runs:=true;
+    foreach key in array keys loop
+      value:=hyrox_private.profile_number(splits#>array[key,'tempo'],0.001,21600);
+      if value is not null then filled:=filled+1; end if;
+      stations:=stations||jsonb_build_object(key,value);
+    end loop;
+    for i in 1..8 loop
+      value:=hyrox_private.profile_number(splits#>array['run_'||i::text,'tempo'],60,1800);
+      if value is null then complete_runs:=false; else runs:=runs+value;filled:=filled+1; end if;
+    end loop;
+    if filled=0 then continue; end if;
+    pace:=case when complete_runs then round(runs/8,3) else null end;
+    official:=case when registered then null else coalesce(hyrox_private.profile_total(item->'officialTotalSeconds'),hyrox_private.profile_total(item->'total')) end;
+    penalty:=case when registered then null else hyrox_private.profile_number(item->'penaltySeconds',0,86400) end;
+    if official is null or penalty>=official then penalty:=null; end if;
+    result:=hyrox_private.clean_performance(jsonb_build_object(
+      'schema',1,'basis',case when registered then 'manual' else 'individual' end,'runPaceSec',pace,'stationSeconds',stations,
+      'source',jsonb_build_object('kind',case when registered then 'manual' else 'race' end,
+        'event',case when registered then 'Tempos registrados no perfil' else hyrox_private.profile_text(item->'name',120) end,
+        'date',day,'category',case when registered then '' else item->>'category' end,
+        'sourceId',case when registered then 'profile:registered' else coalesce(nullif(hyrox_private.profile_text(item->'sourceId',200),''),hyrox_private.profile_text(item->'id',200)) end),
+      'officialTotalSec',official,'penaltySec',penalty,'context',''));
+    return jsonb_build_object('performance',result,'sourceKind',case when registered then 'registered' else 'history' end,
+      'recordId',case when registered then null else nullif(hyrox_private.profile_text(item->'id',200),'') end);
+  end loop;
+  return null;
+end;
+$$;
+
+create function hyrox_private.roster_candidates(p_actor uuid)
+returns table(user_id uuid,display_name text,can_sync_profile boolean)
+language plpgsql stable security invoker set search_path='' as $$
+declare actor_role text;
+begin
+  select role into actor_role from public.profiles where id=p_actor;
+  if actor_role='coach' then
+    return query select a.id,left(coalesce(nullif(btrim(a.name),''),p.name),80),true
+      from public.athlete_data a join public.profiles p on p.id=a.id join auth.users u on u.id=a.id and not u.is_anonymous
+      where a.coach_id=p_actor and a.id<>p_actor;
+  elsif actor_role='aluno' then
+    return query select a.id,left(coalesce(nullif(btrim(a.name),''),p.name),80),false
+      from public.athlete_data own_data
+      join public.profiles coach on coach.id=own_data.coach_id and coach.role='coach'
+      join public.athlete_data a on a.coach_id=own_data.coach_id and a.id<>p_actor
+      join public.profiles p on p.id=a.id join auth.users u on u.id=a.id and not u.is_anonymous
+      where own_data.id=p_actor and exists(
+        select 1 from public.coach_groups g where g.coach_id=own_data.coach_id and p_actor=any(g.members) and a.id=any(g.members)
+      );
+  end if;
+end;
+$$;
+
+create function hyrox_private.refresh_profiles(p_team_id uuid)
+returns void language plpgsql volatile security invoker set search_path='' as $$
+declare m hyrox_private.members%rowtype; source_payload jsonb; source_version integer; snapshot jsonb; perf jsonb; next_status text;
+begin
+  -- Caller already holds the team row lock. Only previously authorized sync
+  -- modes can read a profile; a peer's mere membership grants no such access.
+  for m in select * from hyrox_private.members where team_id=p_team_id and sync_mode in ('self','coach') order by user_id loop
+    if exists(select 1 from hyrox_private.profile_sync_preferences where team_id=p_team_id and user_id=m.user_id and disabled) then
+      update hyrox_private.members set performance=null,shared_at=null,sync_mode='off',sync_status='paused',sync_manager_id=null,sync_source_version=null,sync_source_kind=null,sync_record_id=null where team_id=p_team_id and user_id=m.user_id;
+      continue;
+    end if;
+    select jsonb_build_object('hyrox',a.payload->'hyrox'),a.version into source_payload,source_version
+      from public.athlete_data a where a.id=m.user_id and (m.sync_mode='self' or exists(
+        select 1 from public.profiles p join hyrox_private.teams t on t.id=p_team_id and t.owner_id=p.id
+        join hyrox_private.members manager on manager.team_id=t.id and manager.user_id=p.id
+        where p.id=m.sync_manager_id and p.role='coach' and a.coach_id=p.id
+      ));
+    if not found then
+      update hyrox_private.members set performance=null,shared_at=null,sync_status='unavailable',sync_source_version=null,sync_source_kind=null,sync_record_id=null where team_id=p_team_id and user_id=m.user_id;
+      continue;
+    end if;
+    snapshot:=hyrox_private.profile_snapshot(source_payload);
+    perf:=snapshot->'performance'; next_status:=case when perf is null then 'pending' else 'shared' end;
+    update hyrox_private.members set performance=perf,
+      shared_at=case when perf is null then null when performance is distinct from perf or shared_at is null then now() else shared_at end,
+      sync_status=next_status,sync_source_version=source_version,sync_source_kind=snapshot->>'sourceKind',sync_record_id=snapshot->>'recordId'
+      where team_id=p_team_id and user_id=m.user_id and (
+        performance is distinct from perf or sync_status is distinct from next_status or sync_source_version is distinct from source_version
+        or sync_source_kind is distinct from snapshot->>'sourceKind' or sync_record_id is distinct from snapshot->>'recordId'
+      );
+  end loop;
+end;
+$$;
+
+create or replace function hyrox_private.team_document(p_team_id uuid,p_user_id uuid)
+returns jsonb language plpgsql stable security invoker set search_path='' as $$
+declare v_team hyrox_private.teams%rowtype; v_members jsonb; v_plans jsonb;
+begin
+  if auth.uid() is null or p_user_id is distinct from auth.uid() or not exists(select 1 from hyrox_private.members where team_id=p_team_id and user_id=p_user_id) then
+    raise sqlstate 'PT403' using message='Você não participa desta equipe.';
+  end if;
+  select * into v_team from hyrox_private.teams where id=p_team_id;
+  if not found then raise sqlstate 'PT403' using message='Você não participa desta equipe.'; end if;
+  select coalesce(jsonb_agg(jsonb_build_object('userId',m.user_id,'displayName',m.display_name,'performance',m.performance,'sharedAt',m.shared_at,'joinedAt',m.joined_at,
+    'sync',jsonb_build_object('mode',m.sync_mode,'status',m.sync_status,'managedBy',m.sync_manager_id,'managedByName',p.name,'sourceVersion',m.sync_source_version,'sourceKind',m.sync_source_kind,'recordId',m.sync_record_id)) order by m.joined_at,m.user_id),'[]'::jsonb)
+    into v_members from hyrox_private.members m left join public.profiles p on p.id=m.sync_manager_id where m.team_id=p_team_id;
+  select coalesce(jsonb_agg(jsonb_build_object('id',p.id,'authorId',p.author_id,'title',p.title,'strategy',p.strategy,'version',p.version,'dataVersion',p.data_version,'stale',p.data_version<>v_team.data_version,'createdAt',p.created_at,'updatedAt',p.updated_at) order by p.updated_at desc,p.id),'[]'::jsonb)
+    into v_plans from hyrox_private.plans p where p.team_id=p_team_id;
+  return jsonb_build_object('userId',p_user_id,'team',jsonb_build_object('id',v_team.id,'name',v_team.name,'format',v_team.format,'capacity',case when v_team.format='relay' then 4 else 2 end,'ownerId',v_team.owner_id,'dataVersion',v_team.data_version,'createdAt',v_team.created_at,'updatedAt',v_team.updated_at,'members',v_members,'plans',v_plans));
+end;
+$$;
+
+-- Keep the reviewed v1 rules as an uncallable implementation detail. The new
+-- dispatcher wraps legacy operations so opt-out cannot be bypassed through v1.
+alter function hyrox_private.team_action(jsonb) rename to team_action_v1;
+revoke all on function hyrox_private.team_action_v1(jsonb) from public,anon,authenticated;
+
+create function hyrox_private.team_action(p_input jsonb)
+returns jsonb language plpgsql volatile security definer set search_path='' as $$
+declare
+  actor uuid:=auth.uid(); action text; v_team_id uuid; target uuid; locked_user uuid; selected record;
+  team hyrox_private.teams%rowtype; result jsonb; candidates jsonb; scope text; disabled boolean; enabled boolean;
+begin
+  if actor is null or coalesce((auth.jwt()->>'is_anonymous')='true',false) or not exists(select 1 from auth.users where id=actor and not is_anonymous) then
+    raise sqlstate 'PT401' using message='Use uma conta cadastrada para acessar as equipes.';
+  end if;
+  if p_input is not null and octet_length(p_input::text)>64000 then raise sqlstate 'PT413' using message='A solicitação excedeu o limite de tamanho.'; end if;
+  action:=hyrox_private.clean_text(p_input->'action',20,'Ação',true);
+  if action in ('roster','addMember','syncProfile','detail') then
+    perform hyrox_private.check_object(p_input,case action when 'addMember' then array['action','teamId','userId'] when 'syncProfile' then array['action','teamId','enabled','consent'] else array['action','teamId'] end,'Solicitação');
+    v_team_id:=hyrox_private.clean_uuid(p_input->'teamId');
+    if action='addMember' then
+      target:=hyrox_private.clean_uuid(p_input->'userId');
+      -- All user locks precede the team lock, in UUID order. This also protects
+      -- the target's 12-team cap when multiple coaches add the same athlete.
+      for locked_user in select distinct x from unnest(array[actor,target]) x order by x loop
+        perform pg_advisory_xact_lock(hashtextextended('hyrox-user:'||locked_user::text,0));
+      end loop;
+    elsif action<>'roster' then perform pg_advisory_xact_lock(hashtextextended('hyrox-user:'||actor::text,0)); end if;
+    if action='roster' then select * into team from hyrox_private.teams t where t.id=v_team_id;
+    else select * into team from hyrox_private.teams t where t.id=v_team_id for update; end if;
+    if not found or not exists(select 1 from hyrox_private.members m where m.team_id=v_team_id and m.user_id=actor) then raise sqlstate 'PT403' using message='Você não participa desta equipe.'; end if;
+    if action in ('roster','addMember') and team.owner_id<>actor then raise sqlstate 'PT403' using message='Somente quem administra a equipe pode adicionar participantes do app.'; end if;
+    if action='roster' then
+      scope:=case when exists(select 1 from public.profiles where id=actor and role='coach') then 'coach_roster'
+        when exists(select 1 from public.athlete_data a join public.profiles p on p.id=a.coach_id and p.role='coach' join public.coach_groups g on g.coach_id=a.coach_id and actor=any(g.members) where a.id=actor) then 'coach_group' else 'none' end;
+      select coalesce(jsonb_agg(jsonb_build_object('userId',r.user_id,'displayName',r.display_name,
+        'alreadyMember',exists(select 1 from hyrox_private.members m where m.team_id=v_team_id and m.user_id=r.user_id),
+        'canSyncProfile',r.can_sync_profile and not exists(select 1 from hyrox_private.profile_sync_preferences pref where pref.team_id=v_team_id and pref.user_id=r.user_id and pref.disabled)) order by r.display_name,r.user_id),'[]'::jsonb)
+        into candidates from hyrox_private.roster_candidates(actor) r;
+      return jsonb_build_object('userId',actor,'teamId',v_team_id,'scope',scope,'candidates',candidates);
+    elsif action='addMember' then
+      select * into selected from hyrox_private.roster_candidates(actor) where user_id=target;
+      if not found then raise sqlstate 'PT403' using message='Este atleta não pertence a um vínculo atual que permita adicioná-lo. Use convite para participantes externos.'; end if;
+      if not exists(select 1 from hyrox_private.members m where m.team_id=v_team_id and m.user_id=target) then
+        if (select count(*) from hyrox_private.members m where m.team_id=v_team_id)>=(case when team.format='relay' then 4 else 2 end) then raise sqlstate 'PT409' using message='A equipe já está completa.'; end if;
+        if (select count(*) from hyrox_private.members m where m.user_id=target)>=12 then raise sqlstate 'PT429' using message='Este atleta já participa do limite de equipes.'; end if;
+        disabled:=exists(select 1 from hyrox_private.profile_sync_preferences pref where pref.team_id=v_team_id and pref.user_id=target and pref.disabled);
+        insert into hyrox_private.members(team_id,user_id,display_name,sync_mode,sync_status,sync_manager_id)
+          values(v_team_id,target,selected.display_name,case when disabled then 'off' when selected.can_sync_profile then 'coach' else 'pending' end,
+            case when disabled then 'paused' else 'pending' end,case when not disabled and selected.can_sync_profile then actor else null end);
+      end if;
+    elsif action='syncProfile' then
+      if jsonb_typeof(p_input->'enabled') is distinct from 'boolean' then raise sqlstate 'PT400' using message='Informe se deseja sincronizar seu resumo.'; end if;
+      enabled:=(p_input->>'enabled')::boolean;
+      if enabled and p_input->'consent' is distinct from 'true'::jsonb then raise sqlstate 'PT400' using message='Confirme a sincronização dos seus tempos esportivos com a equipe.'; end if;
+      if not enabled and p_input?'consent' and jsonb_typeof(p_input->'consent') not in ('boolean','null') then raise sqlstate 'PT400' using message='Consentimento inválido.'; end if;
+      insert into hyrox_private.profile_sync_preferences(team_id,user_id,disabled) values(v_team_id,actor,not enabled)
+        on conflict on constraint profile_sync_preferences_pkey do update set disabled=excluded.disabled;
+      update hyrox_private.members m set sync_mode=case when enabled then 'self' else 'off' end,sync_status=case when enabled then 'pending' else 'paused' end,
+        sync_manager_id=null,sync_source_version=null,sync_source_kind=null,sync_record_id=null,
+        performance=case when enabled then performance else null end,shared_at=case when enabled then shared_at else null end
+        where m.team_id=v_team_id and m.user_id=actor;
+    end if;
+    perform hyrox_private.refresh_profiles(v_team_id);
+    return hyrox_private.team_document(v_team_id,actor);
+  end if;
+
+  -- Other actions retain the v1 authorization, slots, locks, invite revocation,
+  -- plan ownership and CAS checks. Membership is rechecked by v1 first.
+  if action='plan' then
+    -- Bring authorized sports snapshots current before v1 checks dataVersion.
+    -- A stale save is rejected; refresh and review are still required by the UI.
+    v_team_id:=hyrox_private.clean_uuid(p_input->'teamId');
+    perform pg_advisory_xact_lock(hashtextextended('hyrox-user:'||actor::text,0));
+    select * into team from hyrox_private.teams t where t.id=v_team_id for update;
+    if not found or not exists(select 1 from hyrox_private.members m where m.team_id=v_team_id and m.user_id=actor) then
+      raise sqlstate 'PT403' using message='Você não participa desta equipe.';
+    end if;
+    perform hyrox_private.refresh_profiles(v_team_id);
+  end if;
+  result:=hyrox_private.team_action_v1(p_input);
+  if action in ('share','unshare') then
+    v_team_id:=hyrox_private.clean_uuid(p_input->'teamId');
+    insert into hyrox_private.profile_sync_preferences(team_id,user_id,disabled) values(v_team_id,actor,true)
+      on conflict on constraint profile_sync_preferences_pkey do update set disabled=true;
+    update hyrox_private.members m set sync_mode=case when action='share' then 'manual' else 'off' end,
+      sync_status=case when action='share' then 'shared' else 'paused' end,sync_manager_id=null,sync_source_version=null,sync_source_kind=null,sync_record_id=null
+      where m.team_id=v_team_id and m.user_id=actor;
+  elsif action='leave' then
+    v_team_id:=hyrox_private.clean_uuid(p_input->'teamId');
+    if exists(select 1 from hyrox_private.teams t where t.id=v_team_id) then
+      insert into hyrox_private.profile_sync_preferences(team_id,user_id,disabled) values(v_team_id,actor,true)
+        on conflict on constraint profile_sync_preferences_pkey do update set disabled=true;
+    end if;
+  elsif action='join' and result?'team' then
+    v_team_id:=(result#>>'{team,id}')::uuid;
+    update hyrox_private.members m set sync_mode='off',sync_status='paused' where m.team_id=v_team_id and m.user_id=actor and m.sync_mode='pending'
+      and exists(select 1 from hyrox_private.profile_sync_preferences pref where pref.team_id=v_team_id and pref.user_id=actor and pref.disabled);
+  end if;
+  if result?'team' then
+    v_team_id:=(result#>>'{team,id}')::uuid;
+    perform hyrox_private.refresh_profiles(v_team_id);
+    return hyrox_private.team_document(v_team_id,actor);
+  end if;
+  return result;
+end;
+$$;
+
+revoke all on all functions in schema hyrox_private from public,anon,authenticated;
+grant execute on function hyrox_private.team_action(jsonb) to authenticated;
+create or replace function public.hyrox_team_action(p_input jsonb)
+returns jsonb language sql volatile security invoker set search_path='' as $$ select hyrox_private.team_action(p_input); $$;
+revoke all on function public.hyrox_team_action(jsonb) from public,anon;
+grant execute on function public.hyrox_team_action(jsonb) to authenticated;
+comment on table hyrox_private.profile_sync_preferences is 'Per-team member-controlled opt-out; persists when a member leaves and is re-added. Never grants access to full profiles.';
+-- END HYROX ROSTER V2 UPGRADE

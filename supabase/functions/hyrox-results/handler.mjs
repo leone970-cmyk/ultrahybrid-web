@@ -1,5 +1,5 @@
 import { normalizeApifyResult, apifySummary, parseOfficialResultUrl, matchesName } from './normalize.mjs';
-import { fetchHyresult, HyresultError } from './hyresult.mjs';
+import { fetchHyresult, searchHyresultName, fetchHyresultSelection, HyresultError } from './hyresult.mjs';
 
 const ACTOR_ID = 'h6rO9Y744eNYMv0WT';
 const API = 'https://api.apify.com/v2';
@@ -98,8 +98,14 @@ export function createHyroxHandler({ env, fetch: request = globalThis.fetch, now
       // References issued before the direct provider existed are Apify-only.
       data.provider ||= 'apify';
       if (data.provider === 'hyresult') {
-        const official = parseOfficialResultUrl(data.url);
-        if (official.sourceId !== data.sourceId || typeof data.digest !== 'string' || !/^[a-f0-9]{64}$/.test(data.digest)) throw new Error();
+        if (data.kind === 'name') {
+          if (!data.selection || typeof data.selection !== 'object' || Array.isArray(data.selection)
+            || typeof data.selection.idp !== 'string' || !/^[A-Za-z0-9_-]{1,160}$/.test(data.selection.idp)) throw new Error();
+        } else {
+          if (data.kind && data.kind !== 'url') throw new Error();
+          const official = parseOfficialResultUrl(data.url);
+          if (official.sourceId !== data.sourceId || typeof data.digest !== 'string' || !/^[a-f0-9]{64}$/.test(data.digest)) throw new Error();
+        }
       } else if (data.provider !== 'apify' || !ID.test(data.ds) || !Number.isInteger(data.index) || data.index < 0 || data.index >= scanLimit
         || typeof data.name !== 'string' || data.name.length > 200 || typeof data.sourceId !== 'string') throw new Error();
       return data;
@@ -126,6 +132,14 @@ export function createHyroxHandler({ env, fetch: request = globalThis.fetch, now
     };
   }
 
+  async function searchName(name, user) {
+    const found = await searchHyresultName(name, { fetch: request });
+    const items = await Promise.all(found.entries.map(async ({ item, selection }) => ({ ...item,
+      reference: await signReference({ provider: 'hyresult', kind: 'name', selection }, user) })));
+    return { provider: 'hyresult', items, partial: found.partial, scanTruncated: found.scanTruncated,
+      scanned: found.scanned, profiles: found.profiles, message: found.message };
+  }
+
   async function search(input, user) {
     let official = null;
     const name = typeof input.name === 'string' ? input.name.trim() : '';
@@ -136,7 +150,7 @@ export function createHyroxHandler({ env, fetch: request = globalThis.fetch, now
       throw new ImportError('Digite o nome do atleta com pelo menos 3 letras.');
     }
     if (official && input.provider !== 'apify') return searchUrl(official, user);
-    if (input.provider === 'hyresult') throw new ImportError('Cole o link individual do resultado oficial para consultar pelo HYRESULT.');
+    if (!official && input.provider !== 'apify') return searchName(name, user);
     if (!token) throw new ImportError('A busca por nome precisa de uma conta Apify conectada no servidor. Cole o link individual do resultado oficial para consultar diretamente pelo HYRESULT.', 503);
     const collection = await dataset();
     const items = [];
@@ -180,8 +194,10 @@ export function createHyroxHandler({ env, fetch: request = globalThis.fetch, now
     const ref = await readReference(input.reference, user);
     if (input.provider && input.provider !== 'auto' && input.provider !== ref.provider) throw new ImportError('A fonte não corresponde à seleção. Faça a busca novamente.');
     if (ref.provider === 'hyresult') {
-      const result = await fetchHyresult(ref.url, { fetch: request });
-      if (result.sourceId !== ref.sourceId || await resultDigest(result) !== ref.digest) throw new ImportError('Os dados da fonte mudaram. Faça a busca novamente para conferir o resultado atualizado.', 409);
+      const result = ref.kind === 'name'
+        ? await fetchHyresultSelection(ref.selection, { fetch: request })
+        : await fetchHyresult(ref.url, { fetch: request });
+      if (ref.kind !== 'name' && (result.sourceId !== ref.sourceId || await resultDigest(result) !== ref.digest)) throw new ImportError('Os dados da fonte mudaram. Faça a busca novamente para conferir o resultado atualizado.', 409);
       result.importedAt = new Date(now()).toISOString();
       return { provider: 'hyresult', result };
     }
@@ -220,7 +236,7 @@ export function createHyroxHandler({ env, fetch: request = globalThis.fetch, now
       try { input = JSON.parse(await limitedText(req, 16384)); } catch (error) { if (error instanceof ImportError) throw error; throw new ImportError('Solicitação inválida.'); }
       if (!input || typeof input !== 'object' || Array.isArray(input)) throw new ImportError('Solicitação inválida.');
       if (input.action === 'status') return reply({ providers: [
-        { id: 'hyresult', label: 'Link oficial · HYRESULT', configured: !!referenceSecret, supports: ['url'] },
+        { id: 'hyresult', label: 'Nome ou link · HYRESULT', configured: !!referenceSecret, supports: ['name', 'url'] },
         { id: 'apify', label: 'Apify · HYROX', configured: !!token, supports: ['name', 'url'] },
       ], canStartApify: false });
       if (!['search', 'detail'].includes(input.action)) throw new ImportError('Ação desconhecida.');

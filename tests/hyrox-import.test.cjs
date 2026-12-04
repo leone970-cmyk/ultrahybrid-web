@@ -145,8 +145,10 @@ test('shows backend configuration errors and prevents network calls in preview m
 
 function renderHarness(invoke, options = {}) {
   let slot = 0, slots = [], effects = [], tree, generation = 1, mounted = true;
+  let profileName = options.athleteName || '', contextKey = 'owner1';
   const c = context({
     ctxNow: () => ({ gen: generation }), ctxOk: ctx => ctx.gen === generation,
+    raceClock: seconds => String(Math.floor(seconds / 60)).padStart(2, '0') + ':' + String(seconds % 60).padStart(2, '0'),
     setTimeout, parseHyroxText: options.parseHyroxText,
     client: { functions: { invoke } },
     React: { createElement: (type, props, ...children) => ({ type, props: props || {}, children: children.flat(Infinity).filter(value => value !== null && value !== false && value !== undefined) }) },
@@ -154,11 +156,64 @@ function renderHarness(invoke, options = {}) {
     useRef: initial => { const index = slot++; if (!(index in slots)) slots[index] = { current: initial }; return slots[index]; },
     useEffect: (callback, deps) => { const index = slot++, previous = slots[index]; if (!previous || deps.some((value, i) => value !== previous.deps[i])) { effects.push(() => { previous?.cleanup?.(); slots[index] = { deps, cleanup: callback() }; }); } }
   });
-  const render = () => { slot = 0; tree = c.HyroxImport({ onSave: options.onSave || (() => {}), history: options.history || [], contextKey: 'owner1' }); const pending = effects; effects = []; pending.forEach(fn => fn()); return tree; };
+  const render = () => { slot = 0; tree = c.HyroxImport({ onSave: options.onSave || (() => {}), onOpenSaved: options.onOpenSaved, athleteName: profileName, history: options.history || [], contextKey }); const pending = effects; effects = []; pending.forEach(fn => fn()); return tree; };
   const all = node => typeof node === 'object' && node ? [node, ...node.children.flatMap(all)] : [];
-  return { render, all: () => all(tree), invalidate: () => { generation++; }, unmount: () => { if (mounted) { mounted = false; slots.forEach(value => value?.cleanup?.()); } } };
+  return { render, all: () => all(tree), invalidate: () => { generation++; }, switchProfile: (name, key) => { generation++; profileName = name; contextKey = key; }, unmount: () => { if (mounted) { mounted = false; slots.forEach(value => value?.cleanup?.()); } } };
 }
 const flush = () => new Promise(resolve => setImmediate(resolve));
+test('opening import searches the profile name automatically once and leaves result saving explicit', async () => {
+  const calls = []; let saves = 0;
+  const harness = renderHarness(async (name, input) => {
+    calls.push(input.body);
+    return { data: input.body.action === 'status' ? { providers: [{ id: 'hyresult', label: 'HYRESULT', supports: ['name', 'url'], configured: true }] } : { provider: 'hyresult', items: [{ id: 'match', name: input.body.name, event: 'Example', reference: 'signed' }] } };
+  }, { athleteName: 'Leone William', onSave: () => { saves++; } });
+  let tree = harness.render(); harness.render(); assert.equal(calls.length, 0);
+  const target = { open: true }; tree.props.onToggle({ target, currentTarget: target });
+  harness.render(); await flush(); harness.render(); await flush(); harness.render();
+  const searches = () => calls.filter(call => call.action === 'search');
+  assert.equal(searches().length, 1); assert.equal(searches()[0].name, 'Leone William'); assert.equal(searches()[0].provider, 'auto');
+  harness.render(); await flush(); harness.render(); assert.equal(searches().length, 1);
+  assert.equal(saves, 0);
+  const input = harness.all().find(node => node.type === 'input' && /Leone William/.test(node.props.placeholder || ''));
+  input.props.onChange({ target: { value: 'Another Athlete' } }); harness.render();
+  harness.all().find(node => node.type === 'form').props.onSubmit({ preventDefault() {} }); await flush(); harness.render();
+  assert.equal(searches().length, 2); assert.equal(searches()[1].name, 'Another Athlete');
+  harness.unmount();
+});
+
+test('profile changes clear a pending search and start the new profile without showing old results', async () => {
+  let finishOld; const searched = [];
+  const harness = renderHarness(async (name, input) => {
+    if (input.body.action === 'status') return { data: { providers: [{ id: 'hyresult', label: 'HYRESULT', supports: ['name', 'url'], configured: true }] } };
+    searched.push(input.body.name);
+    if (input.body.name === 'Old Athlete') return new Promise(resolve => { finishOld = resolve; });
+    return { data: { provider: 'hyresult', items: [{ id: 'new', name: 'New Athlete', reference: 'new-signed' }] } };
+  }, { athleteName: 'Old Athlete' });
+  const tree = harness.render(), target = { open: true }; tree.props.onToggle({ target, currentTarget: target });
+  harness.render(); await flush(); harness.render(); await flush(); harness.render();
+  assert.deepEqual(searched, ['Old Athlete']);
+  harness.switchProfile('New Athlete', 'owner2'); harness.render(); harness.render(); await flush(); harness.render(); await flush(); harness.render();
+  finishOld({ data: { provider: 'hyresult', items: [{ id: 'old', name: 'OLD PRIVATE RESPONSE', reference: 'old-signed' }] } });
+  await flush(); harness.render();
+  assert.deepEqual(searched, ['Old Athlete', 'New Athlete']);
+  assert.ok(!harness.all().some(node => node.children.includes('OLD PRIVATE RESPONSE')));
+  harness.unmount();
+});
+
+test('a result already in history opens directly without importing or reading it again', async () => {
+  const record = { id: 'local', name: 'Saved race', sourceId: 'hyrox:9:H_TEST:ATHLETE1', sourceUrl: officialURL, total: 4260, date: '2026-10-17', category: 'Individual Pro' };
+  const opened = [], calls = [];
+  const harness = renderHarness(async (name, input) => {
+    calls.push(input.body.action);
+    return { data: input.body.action === 'status' ? { providers: [{ id: 'hyresult', label: 'HYRESULT', supports: ['name', 'url'], configured: true }] } : { provider: 'hyresult', items: [{ id: 'hyresult:ATHLETE1', resultId: 'ATHLETE1', sourceSeason: 9, name: 'Leone William', event: 'Saved race', reference: 'signed' }] } };
+  }, { athleteName: 'Leone William', history: [record], onOpenSaved: value => opened.push(value), onSave: () => { throw new Error('Must not reimport'); } });
+  const tree = harness.render(), target = { open: true }; tree.props.onToggle({ target, currentTarget: target });
+  harness.render(); await flush(); harness.render(); await flush(); harness.render();
+  const found = harness.all().filter(node => node.type === 'button' && node.children.includes('Abrir no histórico')).at(-1);
+  await found.props.onClick(); harness.render();
+  assert.equal(opened.length, 1); assert.equal(opened[0], record); assert.equal(calls.includes('detail'), false);
+  harness.unmount();
+});
 test('loads provider status only when opened, blocks duplicate search clicks, and discards results after account changes', async () => {
   let completeSearch, searches = 0, statuses = 0;
   const harness = renderHarness(async (name, input) => {

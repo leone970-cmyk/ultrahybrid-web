@@ -184,3 +184,19 @@ test('RPC timeouts ask for refresh because a write may already have committed', 
   assert.equal(result.status, 503);
   assert.match((await result.json()).error, /Atualize a equipe/);
 });
+
+test('roster and direct addition accept only team and target identity, never profile data', () => {
+  assert.deepEqual(normalizeTeamAction({ action: 'roster', teamId }), { action: 'roster', teamId });
+  assert.deepEqual(normalizeTeamAction({ action: 'addMember', teamId, userId: ids[1] }), { action: 'addMember', teamId, userId: ids[1] });
+  for (const extra of [{ performance: manual() }, { displayName: 'Impersonated' }, { coachId: ids[0] }]) {
+    assert.throws(() => normalizeTeamAction({ action: 'addMember', teamId, userId: ids[1], ...extra }), /campo não permitido/);
+  }
+});
+
+test('profile sync is own-user only and needs explicit boolean consent to enable', () => {
+  assert.deepEqual(normalizeTeamAction({ action: 'syncProfile', teamId, enabled: true, consent: true }), { action: 'syncProfile', teamId, enabled: true, consent: true });
+  assert.deepEqual(normalizeTeamAction({ action: 'syncProfile', teamId, enabled: false }), { action: 'syncProfile', teamId, enabled: false });
+  for (const value of [undefined, false, 'true', 1]) assert.throws(() => normalizeTeamAction({ action: 'syncProfile', teamId, enabled: true, consent: value }), /Confirme/);
+  assert.throws(() => normalizeTeamAction({ action: 'syncProfile', teamId, enabled: 'true', consent: true }), /Informe/);
+  assert.throws(() => normalizeTeamAction({ action: 'syncProfile', teamId, enabled: true, consent: true, userId: ids[1] }), /campo não permitido/);
+});
