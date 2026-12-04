@@ -1,0 +1,142 @@
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const path = require('node:path');
+const vm = require('node:vm');
+
+const html = fs.readFileSync(path.join(__dirname, '..', 'index.html'), 'utf8');
+const start = html.indexOf('// UltraHybrid HYROX integration:');
+const end = html.indexOf('// End UltraHybrid HYROX integration.', start);
+assert.ok(start > 0 && end > start);
+const source = html.slice(start, end);
+const ORDER = [
+  ['run_1', 'Run 1'], ['ski', 'SkiErg'], ['run_2', 'Run 2'], ['sled_push', 'Sled Push'],
+  ['run_3', 'Run 3'], ['sled_pull', 'Sled Pull'], ['run_4', 'Run 4'], ['burpee', 'Burpee Broad Jump'],
+  ['run_5', 'Run 5'], ['row', 'Row'], ['run_6', 'Run 6'], ['farmers', 'Farmers Carry'],
+  ['run_7', 'Run 7'], ['lunge', 'Sandbag Lunges'], ['run_8', 'Run 8'], ['wallball', 'Wall Balls']
+];
+function context(overrides = {}) {
+  const scope = vm.createContext({
+    URL, Date, HX_ORDER: ORDER, IS_PREVIEW: false,
+    localDay: () => '2026-12-04',
+    clockSec: value => String(value).replace(/[.,]\d+$/, '').split(':').map(Number).reduce((sum, part) => sum * 60 + part, 0),
+    ...overrides
+  });
+  vm.runInContext(source, scope);
+  return scope;
+}
+const officialURL = 'https://results.hyrox.com/season-9/?content=detail&event=H_TEST&idp=ATHLETE1';
+function sample(extra = {}) {
+  return {
+    legs: Object.fromEntries([...ORDER.map(([key]) => [key, '04:00']), ['roxzone', '06:00']]),
+    total: '1:11:00', event: 'HYROX São Paulo', date: '2026-10-17', category: 'Individual Pro',
+    ageGroup: '30-34', rank: 5, agRank: 2, sourceId: 'hyrox:9:H_TEST:ATHLETE1',
+    sourceUrl: officialURL, provider: 'apify', athlete: 'Leone William', division: 'HYROX PRO',
+    penalties: '+01:00', bonuses: '', notes: [], ...extra
+  };
+}
+
+test('routes official links as URLs and names as names; rejects foreign or credential-bearing URLs', () => {
+  const c = context();
+  assert.equal(c.hyroxSearchQuery('Leone William').name, 'Leone William');
+  assert.equal(c.hyroxSearchQuery(officialURL).url, officialURL);
+  assert.match(c.hyroxSearchQuery('results.hyrox.com/season-9/?event=R&idp=P').url, /^https:\/\//);
+  for (const value of ['http://results.hyrox.com/season-9/', 'https://results.hyrox.com.evil.test/', 'https://user@results.hyrox.com/', 'https://example.org/']) {
+    assert.throws(() => c.hyroxSearchQuery(value), /link HTTPS/);
+  }
+});
+
+test('preserves absent source fields and station aliases without inventing Roxzone, date, or total', () => {
+  const c = context(), row = sample({ date: '', total: '' });
+  delete row.legs.roxzone;
+  row.legs.lunges = row.legs.lunge; delete row.legs.lunge;
+  row.legs.wallballs = row.legs.wallball; delete row.legs.wallball;
+  const draft = c.hyroxImportDraft(row, true);
+  assert.equal(draft.date, ''); assert.equal(draft.total, ''); assert.equal(draft.legs.roxzone, '');
+  assert.equal(draft.legs.lunge, '04:00'); assert.equal(draft.legs.wallball, '04:00');
+});
+
+test('requires the published final time for an API import and preserves penalties separately', () => {
+  const c = context();
+  assert.throws(() => c.hyroxImportRecord(c.hyroxImportDraft(sample({ total: '' }), true), []), /tempo final publicado/);
+  const record = c.hyroxImportRecord(c.hyroxImportDraft(sample(), true), []);
+  assert.equal(record.total, 4260); // Official total, rather than the 4200-second sum of the splits.
+  assert.equal(record.penalties, '+01:00'); assert.equal(record.sourceTotal, '1:11:00');
+  assert.equal(record.sourceId, 'hyrox:9:H_TEST:ATHLETE1'); assert.equal(record.athlete, 'Leone William');
+});
+
+test('keeps legacy pasted-text total calculation and optional missing Roxzone', () => {
+  const c = context(), row = sample({ total: '' }); delete row.legs.roxzone;
+  const record = c.hyroxImportRecord(c.hyroxImportDraft(row, false), []);
+  assert.equal(record.total, 3840); assert.equal(record.splits.roxzone, undefined);
+  assert.equal(record.sourceId, undefined);
+});
+
+test('deduplicates official identity across providers and navigation URL variants', () => {
+  const c = context(), row = sample(), draft = c.hyroxImportDraft(row, true);
+  const history = [{ sourceId: 'another-provider-id', sourceUrl: officialURL + '&lang=FR&pid=list' }];
+  assert.throws(() => c.hyroxImportRecord(draft, history), /já está no seu histórico/);
+  assert.equal(c.hyroxSameResult(history[0], { sourceUrl: officialURL.replace('H_TEST', 'H_OTHER') }), false);
+});
+
+test('requires all 16 stages and a real past calendar date; invalid clock values cannot silently become times', () => {
+  const c = context(), missing = sample(); delete missing.legs.ski;
+  assert.throws(() => c.hyroxImportRecord(c.hyroxImportDraft(missing, true), []), /SkiErg/);
+  assert.throws(() => c.hyroxImportRecord(c.hyroxImportDraft(sample({ date: '2026-02-31' }), true), []), /data da prova/);
+  assert.throws(() => c.hyroxImportRecord(c.hyroxImportDraft(sample({ date: '2027-01-01' }), true), []), /data da prova/);
+  const malformed = sample(); malformed.legs.run_1 = '03:99';
+  assert.throws(() => c.hyroxImportRecord(c.hyroxImportDraft(malformed, true), []), /Run 1/);
+});
+
+test('sends only the supported action and search inputs to the authenticated Edge Function', async () => {
+  const calls = [];
+  const c = context({ client: { functions: { invoke: async (...args) => { calls.push(args); return { data: { items: [] }, error: null }; } } } });
+  await c.hyroxResultsRequest('search', { provider: 'auto', name: 'Leone William' });
+  assert.equal(calls.length, 1); assert.equal(calls[0][0], 'hyrox-results');
+  assert.equal(calls[0][1].body.action, 'search'); assert.equal(calls[0][1].body.name, 'Leone William');
+  assert.equal(calls[0][1].body.token, undefined);
+});
+
+test('shows backend configuration errors and prevents network calls in preview mode', async () => {
+  const c = context({ client: { functions: { invoke: async () => ({ error: { context: { json: async () => ({ error: 'Apify ainda não configurado.' }) } } }) } } });
+  await assert.rejects(c.hyroxResultsRequest('search', { name: 'Leone William' }), /Apify ainda não configurado/);
+  let calls = 0;
+  const preview = context({ IS_PREVIEW: true, client: { functions: { invoke: async () => { calls++; return { data: {} }; } } } });
+  await assert.rejects(preview.hyroxResultsRequest('search', { name: 'Leone William' }), /Entre na sua conta/);
+  assert.equal(calls, 0);
+});
+
+function renderHarness(invoke) {
+  let slot = 0, slots = [], effects = [], tree, generation = 1, mounted = true;
+  const c = context({
+    ctxNow: () => ({ gen: generation }), ctxOk: ctx => ctx.gen === generation,
+    client: { functions: { invoke } },
+    React: { createElement: (type, props, ...children) => ({ type, props: props || {}, children: children.flat(Infinity).filter(value => value !== null && value !== false && value !== undefined) }) },
+    useState: initial => { const index = slot++; if (!(index in slots)) slots[index] = typeof initial === 'function' ? initial() : initial; return [slots[index], value => { slots[index] = typeof value === 'function' ? value(slots[index]) : value; }]; },
+    useRef: initial => { const index = slot++; if (!(index in slots)) slots[index] = { current: initial }; return slots[index]; },
+    useEffect: (callback, deps) => { const index = slot++, previous = slots[index]; if (!previous || deps.some((value, i) => value !== previous.deps[i])) { effects.push(() => { previous?.cleanup?.(); slots[index] = { deps, cleanup: callback() }; }); } }
+  });
+  const render = () => { slot = 0; tree = c.HyroxImport({ onSave: () => {}, history: [], contextKey: 'owner1' }); const pending = effects; effects = []; pending.forEach(fn => fn()); return tree; };
+  const all = node => typeof node === 'object' && node ? [node, ...node.children.flatMap(all)] : [];
+  return { render, all: () => all(tree), invalidate: () => { generation++; }, unmount: () => { if (mounted) { mounted = false; slots.forEach(value => value?.cleanup?.()); } } };
+}
+const flush = () => new Promise(resolve => setImmediate(resolve));
+test('loads provider status only when opened, blocks duplicate search clicks, and discards results after account changes', async () => {
+  let completeSearch, searches = 0, statuses = 0;
+  const harness = renderHarness(async (name, input) => {
+    if (input.body.action === 'status') { statuses++; return { data: { providers: [{ id: 'apify', label: 'Apify', configured: true }] } }; }
+    searches++; return new Promise(resolve => { completeSearch = resolve; });
+  });
+  let tree = harness.render(); assert.equal(statuses, 0);
+  const target = { open: true }; tree.props.onToggle({ target, currentTarget: target });
+  harness.render(); await flush(); harness.render(); assert.equal(statuses, 1);
+  const input = harness.all().find(node => node.type === 'input' && /Leone William/.test(node.props.placeholder || ''));
+  input.props.onChange({ target: { value: 'Leone William' } }); harness.render();
+  const form = harness.all().find(node => node.type === 'form');
+  form.props.onSubmit({ preventDefault() {} }); form.props.onSubmit({ preventDefault() {} });
+  assert.equal(searches, 1);
+  harness.invalidate(); completeSearch({ data: { provider: 'apify', items: [{ id: 'wrong-session', name: 'STALE NAME', reference: {} }] } });
+  await flush(); harness.render();
+  assert.equal(harness.all().some(node => node.children.includes('STALE NAME')), false);
+  harness.unmount();
+});

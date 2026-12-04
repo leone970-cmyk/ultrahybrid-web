@@ -1,0 +1,199 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { createHyroxHandler } from '../supabase/functions/hyrox-results/handler.mjs';
+
+const actor = 'h6rO9Y744eNYMv0WT';
+const dataset = 'DatasetTest1234567';
+const fixedTime = Date.parse('2026-12-04T20:00:00Z');
+const source = 'https://results.hyrox.com/season-8/?content=detail&event=HPRO_TEST&idp=RESULT_TEST';
+const fixture = {
+  season: '25/26', eventName: '2026 Example', division: 'HYROX PRO - Saturday',
+  entryName: 'Example, Runner (BRA)', raceDate: '2026-04-25', resultStatus: 'finished',
+  raceCode: 'HPRO_TEST', resultId: 'RESULT_TEST', sourceResultUrl: source,
+  finishTime: '01:23:59', transitionTime: '00:07:30', overallRank: 90,
+  stationSplits: Array.from({length: 8}, (_, i) => ({stationNumber: i + 1, splitTime: '00:03:00'})),
+  runningLegSplits: Array.from({length: 8}, (_, i) => ({legNumber: i + 1, splitTime: '00:04:00'})),
+};
+const json = (data, status = 200, headers = {}) => new Response(JSON.stringify(data), {status, headers: {'Content-Type': 'application/json', ...headers}});
+const body = (action, extra = {}, auth = 'Bearer test-session', origin = 'https://ultrahybrid.com.br') => new Request('https://project.example/functions/v1/hyrox-results', {method:'POST',headers:{'Content-Type':'application/json',...(auth ? {Authorization:auth}:{}),...(origin ? {Origin:origin}: {})},body:JSON.stringify({action,...extra})});
+
+function setup({ rows = [fixture], token = 'test-apify-secret', explicit = dataset, user = 'user-one', authStatus = 200, scanLimit = '5000', runActor = actor, responseHook } = {}) {
+  const calls = [];
+  let currentTime = fixedTime;
+  const settings = { SUPABASE_URL:'https://project.example', SUPABASE_PUBLISHABLE_KEYS:JSON.stringify({default:'public-test-key'}), APIFY_TOKEN:token, APIFY_HYROX_DATASET_ID:explicit, APIFY_HYROX_MAX_SCAN:scanLimit };
+  const handler = createHyroxHandler({env:key=>settings[key],now:()=>currentTime,fetch:async (url, init)=>{
+    calls.push({url,init});
+    if (url === 'https://project.example/auth/v1/user') return json({id:user},authStatus);
+    if (responseHook) { const response = responseHook(url,init); if(response) return response; }
+    if (url === `https://api.apify.com/v2/actors/${actor}/runs/last?status=SUCCEEDED`) return json({data:{actId:runActor,status:'SUCCEEDED',defaultDatasetId:dataset}});
+    if (url.startsWith(`https://api.apify.com/v2/datasets/${dataset}/items?`)) {
+      const parsed = new URL(url), offset = Number(parsed.searchParams.get('offset')), limit = Number(parsed.searchParams.get('limit'));
+      return json(rows.slice(offset,offset+limit),200,{'x-apify-pagination-total':String(rows.length)});
+    }
+    throw new Error('Unexpected URL '+url);
+  }});
+  return { handler, calls, setTime:time=>currentTime=time };
+}
+
+test('rejects missing authentication and foreign origins before any upstream request',async()=>{
+  const app=setup();
+  assert.equal((await app.handler(body('search',{name:'Runner Example'},''))).status,401);
+  assert.equal((await app.handler(body('search',{name:'Runner Example'},'Bearer test','https://evil.example'))).status,403);
+  assert.equal(app.calls.length,0);
+});
+
+test('validates the Supabase session; never forwards user JWT to Apify',async()=>{
+  const invalid=setup({authStatus:401});
+  assert.equal((await invalid.handler(body('search',{name:'Runner Example'}))).status,401);
+  assert.equal(invalid.calls.length,1);
+  const valid=setup();
+  const response=await valid.handler(body('search',{name:'Runner Example'}));
+  assert.equal(response.status,200);
+  assert.equal(valid.calls[0].init.headers.Authorization,'Bearer test-session');
+  for(const call of valid.calls.slice(1)) {
+    assert.equal(call.init.headers.Authorization,'Bearer test-apify-secret');
+    assert.equal(call.init.method,'GET');
+    assert.equal(call.init.redirect,'error');
+    assert.ok(!call.url.includes('secret'));
+  }
+});
+
+test('unconfigured service is explicit and does not contact Apify',async()=>{
+  const app=setup({token:''});
+  const status=await (await app.handler(body('status'))).json();
+  assert.deepEqual(status,{providers:[{id:'apify',label:'Apify · HYROX',configured:false}],canStartApify:false});
+  const response=await app.handler(body('search',{name:'Runner Example'}));
+  assert.equal(response.status,503);
+  assert.match((await response.json()).error,/conectar a conta Apify/);
+  assert.ok(app.calls.every(call=>call.url.endsWith('/auth/v1/user')));
+});
+
+test('Auth outages and rate limits do not report an expired user session',async()=>{
+  for(const authStatus of [503,429]) {
+    const app=setup({authStatus});
+    const response=await app.handler(body('search',{name:'Runner Example'}));
+    assert.equal(response.status,503,`Auth ${authStatus} is temporary unavailability`);
+    assert.deepEqual(await response.json(),{error:'Não foi possível verificar a sessão. Tente novamente.'});
+    assert.equal(app.calls.length,1);
+    assert.ok(app.calls[0].url.endsWith('/auth/v1/user'));
+  }
+});
+
+test('Auth unauthorized and forbidden responses still deny the session',async()=>{
+  for(const authStatus of [401,403]) {
+    const app=setup({authStatus});
+    const response=await app.handler(body('search',{name:'Runner Example'}));
+    assert.equal(response.status,401,`Auth ${authStatus} denies user access`);
+    assert.deepEqual(await response.json(),{error:'Sessão expirada. Entre novamente.'});
+    assert.equal(app.calls.length,1);
+    assert.ok(app.calls[0].url.endsWith('/auth/v1/user'));
+  }
+});
+
+test('search and detail preserve the selected public result with a user-bound reference',async()=>{
+  const app=setup();
+  const found=await (await app.handler(body('search',{provider:'apify',name:'runner example'}))).json();
+  assert.equal(found.items.length,1);
+  assert.equal(found.items[0].name,fixture.entryName);
+  assert.equal(found.items[0].sourceId,'hyrox:8:HPRO_TEST:RESULT_TEST');
+  const reference=found.items[0].reference;
+  const detail=await app.handler(body('detail',{provider:'apify',reference}));
+  assert.equal(detail.status,200);
+  const data=await detail.json();
+  assert.equal(data.result.total,'1:23:59');
+  assert.equal(data.result.legs.run_8,'04:00');
+  assert.equal(data.result.legs.roxzone,'07:30');
+  assert.equal(data.result.importedAt,'2026-12-04T20:00:00.000Z');
+  const other=setup({user:'user-two'});
+  assert.equal((await other.handler(body('detail',{reference}))).status,400);
+  assert.equal(other.calls.length,1);
+});
+
+test('rejects tampered and expired references without reading a dataset',async()=>{
+  const app=setup();
+  const found=await (await app.handler(body('search',{name:'Runner Example'}))).json();
+  const reference=found.items[0].reference;
+  const count=app.calls.length;
+  assert.equal((await app.handler(body('detail',{reference:'a'+reference}))).status,400);
+  app.setTime(fixedTime+3600001);
+  assert.equal((await app.handler(body('detail',{reference}))).status,400);
+  assert.equal(app.calls.length,count+2);
+});
+
+test('official URLs are matched by season, race and result ID; arbitrary URLs never fetched',async()=>{
+  const app=setup();
+  const found=await (await app.handler(body('search',{url:source}))).json();
+  assert.equal(found.items.length,1);
+  const wrong=await (await app.handler(body('search',{url:source.replace('season-8','season-7')}))).json();
+  assert.equal(wrong.items.length,0);
+  const count=app.calls.length;
+  assert.equal((await app.handler(body('search',{url:'https://127.0.0.1/secret'}))).status,400);
+  assert.equal(app.calls.length,count+1);
+  assert.ok(app.calls.every(call=>!call.url.startsWith('https://results.hyrox.com')));
+});
+
+test('missing configured dataset resolves only the fixed actor last successful run',async()=>{
+  const app=setup({explicit:''});
+  assert.equal((await app.handler(body('search',{name:'Runner Example'}))).status,200);
+  assert.ok(app.calls.some(call=>call.url===`https://api.apify.com/v2/actors/${actor}/runs/last?status=SUCCEEDED`));
+  const wrong=setup({explicit:'',runActor:'unrelatedActor123'});
+  assert.equal((await wrong.handler(body('search',{name:'Runner Example'}))).status,404);
+  assert.equal(wrong.calls.length,2);
+});
+
+test('a dataset scan limit does not incorrectly report absence from all official results',async()=>{
+  const rows=Array.from({length:150},()=>({...fixture,entryName:'Someone Else'}));
+  rows[120]=fixture;
+  const app=setup({rows,scanLimit:'100'});
+  const data=await (await app.handler(body('search',{name:'Runner Example'}))).json();
+  assert.equal(data.items.length,0);
+  assert.equal(data.partial,true);
+  assert.equal(data.scanTruncated,true);
+  assert.match(data.message,/não confirma ausência/);
+});
+
+test('nonfinishers can be listed but cannot be imported as completed results',async()=>{
+  const app=setup({rows:[{...fixture,resultStatus:'disqualified'}]});
+  const found=await (await app.handler(body('search',{name:'Runner Example'}))).json();
+  assert.equal(found.items[0].eligible,false);
+  assert.equal((await app.handler(body('detail',{reference:found.items[0].reference}))).status,400);
+});
+
+test('upstream auth failures are sanitized and no API response leaks the token',async()=>{
+  const app=setup({responseHook:()=>json({error:'test-apify-secret'},403)});
+  const response=await app.handler(body('search',{name:'Runner Example'}));
+  assert.equal(response.status,502);
+  const text=await response.text();
+  assert.ok(!text.includes('test-apify-secret'));
+  assert.match(text,/credencial do Apify/);
+});
+
+test('preflight allows only known origins and paid-run actions are not exposed',async()=>{
+  const app=setup();
+  const response=await app.handler(new Request('https://project.example/functions/v1/hyrox-results',{method:'OPTIONS',headers:{Origin:'https://ultrahybrid.com.br'}}));
+  assert.equal(response.status,204);
+  assert.equal(response.headers.get('access-control-allow-origin'),'https://ultrahybrid.com.br');
+  assert.equal(app.calls.length,0);
+  assert.equal((await app.handler(body('start'))).status,400);
+  assert.equal(app.calls.length,1);
+});
+
+test('empty and malformed dataset rows preserve the raw offset used by detail',async()=>{
+  const app=setup({rows:[{},[],null,fixture]});
+  const found=await (await app.handler(body('search',{url:source}))).json();
+  assert.equal(found.items.length,1);
+  const response=await app.handler(body('detail',{reference:found.items[0].reference}));
+  assert.equal(response.status,200);
+  const data=await response.json();
+  assert.equal(data.result.athlete,fixture.entryName);
+  const datasetCalls=app.calls.filter(call=>call.url.includes('/datasets/'));
+  assert.ok(datasetCalls.every(call=>call.url.includes('skipEmpty=false')&&!call.url.includes('clean=true')));
+  assert.match(datasetCalls.at(-1).url,/offset=3&limit=1/);
+});
+
+test('punctuation-only names cannot enumerate a dataset',async()=>{
+  const app=setup();
+  const response=await app.handler(body('search',{name:'...'}));
+  assert.equal(response.status,400);
+  assert.equal(app.calls.length,1);
+});
