@@ -113,6 +113,7 @@ test('deduplicates official identity across providers and navigation URL variant
   const history = [{ sourceId: 'another-provider-id', sourceUrl: officialURL + '&lang=FR&pid=list' }];
   assert.throws(() => c.hyroxImportRecord(draft, history), /já está no seu histórico/);
   assert.equal(c.hyroxSameResult(history[0], { sourceUrl: officialURL.replace('H_TEST', 'H_OTHER') }), false);
+  assert.equal(c.hyroxSameResult({ sourceUrl: officialURL.replace('/?', '/index.php?') }, { sourceUrl: officialURL }), true, 'index.php navigation alias does not duplicate a legacy import');
 });
 
 test('requires all 16 stages and a real past calendar date; invalid clock values cannot silently become times', () => {

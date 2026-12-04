@@ -30,7 +30,8 @@ function render(name, { viewer, profile, preview = false }) {
     fitnessReport: (activities, db, options) => { calls.fitness.push({ activities, db, options }); return { ok: false }; },
     estimateBacktest: (db, activities, options) => { calls.backtest.push({ db, activities, options }); return { n: 0, items: [], mape: 0, bias: 0 }; },
     estimateRace: (history, activities, registered, category) => { calls.race.push({ history, activities, registered, category }); return { ok: false, reason: 'sem dados suficientes no teste' }; },
-    estFatigued: () => false,
+    // Cache behavior is covered by hyrox-recovery-estimate.test.cjs; this harness isolates activity ownership.
+    estEstimateKey: db => JSON.stringify(db.hyrox?._history || []),
     estKind: category => /Duplas|Revezamento/.test(category) ? 'team' : 'solo',
     Date,
   };

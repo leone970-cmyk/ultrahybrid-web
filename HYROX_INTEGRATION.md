@@ -2,11 +2,16 @@
 
 ## O que foi implementado
 
-O formulário **Importar resultado oficial da HYROX**, em Métricas Ultra, permite buscar por nome ou pelo link individual oficial, escolher a prova, conferir os tempos e salvar no histórico. A leitura de texto colado continua disponível.
+O formulário **Importar resultado da HYROX** permite buscar por nome ou pelo link individual oficial, escolher a prova, conferir os tempos e salvar no histórico. A leitura de texto colado continua disponível. Há confirmação visível durante a busca, após a leitura e depois que o salvamento termina; erros preservam o rascunho para nova tentativa.
 
-A função Supabase `hyrox-results` autentica a sessão do aplicativo e consulta uma coleta existente do ator Apify `maximedupre/hyrox-race-results` (ID `h6rO9Y744eNYMv0WT`). A adaptação segue o contrato público do build `2.0.1`.
+A função Supabase `hyrox-results` autentica a sessão e usa dois caminhos:
 
-Esta versão executa somente leituras da API Apify. Ela **não inicia coletas**, não cria assinaturas e não altera o banco de dados. O usuário salva o resultado pelo fluxo de histórico já existente no aplicativo.
+- **Link oficial:** consulta pública direta no HYRESULT, com o identificador da página oficial. Confere temporada, evento e resultado antes de aceitar os dados. Aceita tanto `/season-8/` quanto `/season-8/index.php`, incluindo os parâmetros extras de navegação. Esse caminho funciona sem uma coleta Apify.
+- **Nome:** procura em uma coleta existente do ator Apify `maximedupre/hyrox-race-results` (ID `h6rO9Y744eNYMv0WT`). A adaptação segue o contrato público do build `2.0.1`. Se não houver coleta, orienta a colar o link oficial.
+
+As consultas são somente de leitura: não iniciam coletas pagas nem criam assinaturas. O usuário salva o resultado pelo fluxo de histórico do aplicativo. A leitura do HYRESULT usa origem fixa, não executa JavaScript da página e não encaminha credenciais do usuário ou do Apify.
+
+O tempo oficial, a penalidade confirmada e o tempo sem penalidades para análise são campos separados. O desconto não é aplicado novamente aos splits e não modifica a classificação. Recuperação e atividades anteriores são descritas em [HYROX_RECOVERY.md](HYROX_RECOVERY.md); equipes, em [HYROX_TEAMS.md](HYROX_TEAMS.md).
 
 ## Ativação no Supabase
 
@@ -14,7 +19,8 @@ No projeto `yijsgmunsqlqnvbincsy`, configure os segredos de Edge Functions:
 
 | Segredo | Necessidade | Valor |
 | --- | --- | --- |
-| `APIFY_TOKEN` | Obrigatório | Token da conta Apify que contém a coleta. Nunca colocar em `config.js`, no HTML, em commits ou no chat. |
+| `APIFY_TOKEN` | Para a busca Apify | Token da conta Apify que contém a coleta. Nunca colocar em `config.js`, no HTML, em commits ou no chat. Também serve como fallback do segredo de assinatura das referências. |
+| `HYROX_REFERENCE_SECRET` | Recomendado; obrigatório para leitura direta se não houver `APIFY_TOKEN` | Segredo estável, somente no servidor, para assinar a seleção de resultados. Não é enviado às fontes consultadas. |
 | `APIFY_HYROX_DATASET_ID` | Opcional | ID de uma coleta específica desse ator, contendo resultados HYROX. Se ausente, a função consulta a última execução `SUCCEEDED` desse ator na conta conectada. |
 | `APIFY_HYROX_MAX_SCAN` | Opcional | Máximo de linhas lidas em uma busca; padrão 5.000, intervalo 100–20.000. Não é teto de cobrança de uma execução. |
 | `APP_ORIGINS` | Opcional | Origens HTTPS adicionais, separadas por vírgula. Os domínios atuais do UltraHybrid já são aceitos. |
@@ -65,7 +71,7 @@ Todas as ações usam `POST /functions/v1/hyrox-results` com sessão Supabase v�
 | --- | --- | --- |
 | `status` | `{action:"status"}` | Fontes disponíveis e configuração, sem segredos. |
 | `search` | `{action:"search",provider:"auto",name:"Leone William"}` ou `url` oficial | Lista limitada de correspondências e referências assinadas. |
-| `detail` | `{action:"detail",provider:"apify",reference:"..."}` | Rascunho para a conferência no aplicativo. |
+| `detail` | `{action:"detail",provider:"apify",reference:"..."}` ou `provider:"hyresult"` com sua referência | Rascunho para a conferência no aplicativo. |
 
 Não há ação de execução paga nem sincronização periódica nesta versão.
 
@@ -77,7 +83,11 @@ Execute os testes locais com:
 node --test tests/hyrox-normalize.test.mjs tests/hyrox-handler.test.mjs tests/hyrox-import.test.cjs
 ```
 
-Os testes usam respostas controladas para verificar tempos, campos ausentes, autenticação, CORS, referências, seleção, duplicados e falhas. Eles não são uma execução real do ator. O teste completo com o nome de Leone depende de token configurado, coleta da prova e sessão válida do aplicativo. Não inserir resultados de teste no histórico real.
+Os testes usam respostas controladas para verificar tempos, campos ausentes, autenticação, CORS, referências, seleção, duplicados e falhas. Eles não são uma execução real do ator. A busca por nome depende de token configurado, coleta da prova e sessão válida do aplicativo. Não inserir resultados de teste no histórico real.
+
+Além dos testes, o adaptador direto foi executado contra os resultados públicos de São Paulo 2026 e Rio de Janeiro 2025. O teste de São Paulo incluiu exatamente o endereço longo com `index.php` enviado pelo atleta. A Edge Function `hyrox-results` foi publicada como versão 5 em 04/12/2026; o reparo do caminho consta no commit `325853a6ac4ce61b5182d4d57e3f08034fd76020`.
+
+Limites: o HYRESULT é uma fonte independente; disponibilidade e formato público podem mudar. A função recusa identidade ambígua ou dados malformados e mantém o fluxo de texto para conferência. A busca por nome continua limitada à coleta disponível e não é uma varredura de todas as provas.
 
 ## Outras fontes avaliadas
 
