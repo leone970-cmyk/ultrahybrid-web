@@ -204,7 +204,8 @@ function HyroxTeams({ db, contextKey = "", planningRoster = [] }) {
   };
   return h("details", { ref:plannerElement, className: "feature-card hx-teams", onToggle: event => { if (event.target === event.currentTarget) setOpened(event.currentTarget.open); } },
     h("summary", null, "Duplas e quartetos"),
-    opened && typeof window !== "undefined" && window.HyroxTeamPlanner && h(window.HyroxTeamPlanner, { key:contextKey, roster:planningRoster, team, own,
+    opened && typeof window !== "undefined" && window.HyroxTeamPlanner && h(window.HyroxTeamPlanner, { key:contextKey, roster:planningRoster, team:own?team:null, own,
+      clubRoster:own && team && roster && roster.teamId===team.id ? {teamId:team.id,candidates:(roster.candidates || []).map(c=>({userId:c.userId,displayName:c.displayName}))} : null,
       convertTest:hxPlannerTestPace,openRequest:plannerRequest,onReview:plan=>{
         if(!team) return; choosePlan(plan);
         requestAnimationFrame(()=>{ const editor=plannerElement.current?.querySelector(".hx-team-editor"); if(editor){editor.scrollIntoView({block:"start"});editor.querySelector("input")?.focus({preventScroll:true});} });

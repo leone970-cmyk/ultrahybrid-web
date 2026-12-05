@@ -276,7 +276,30 @@
           }},"Revisar plano da equipe"),lastReview && h("p",{role:"status"},lastReview))));
   }
 
-  function HyroxTeamPlanner({team, roster, own, onReview, openRequest, convertTest}) {
+  function privatePlanningRoster(available, team, clubRoster) {
+    const people = new Map();
+    for (const person of Array.isArray(available) ? available : []) {
+      if (person?.userId) people.set(String(person.userId),{...person,userId:String(person.userId)});
+    }
+    if (!team?.id) return [...people.values()];
+    for (const person of team.members || []) {
+      if (!person?.userId) continue;
+      const id=String(person.userId), existing=people.get(id);
+      if (existing?.performance || (!person.performance && existing)) continue;
+      people.set(id,{...existing,userId:id,displayName:person.displayName || existing?.displayName || "Participante",
+        performance:person.performance || null,sourceLabel:person.performance ? "Resumo compartilhado com a equipe aberta." : "Participante da equipe aberta."});
+    }
+    if (clubRoster?.teamId===team.id) {
+      for (const candidate of clubRoster.candidates || []) {
+        if (!candidate?.userId || people.has(String(candidate.userId))) continue;
+        people.set(String(candidate.userId),{userId:String(candidate.userId),displayName:candidate.displayName || "Participante",
+          performance:null,sourceLabel:"Cadastro disponível para a equipe. Informe uma marca para este cenário."});
+      }
+    }
+    return [...people.values()];
+  }
+
+  function HyroxTeamPlanner({team, roster, own, clubRoster, onReview, openRequest, convertTest}) {
     const {useState,useEffect,useMemo} = root.React;
     const [mode,setMode] = useState(team ? "shared" : "private"), [format,setFormat] = useState("doubles");
     const [divisionCode,setDivisionCode] = useState(""), [slots,setSlots] = useState(()=>{
@@ -295,7 +318,7 @@
         setMode("private"); setFormat(openRequest.format);
       }
     },[openRequest]);
-    const safeRoster = useMemo(()=>Array.isArray(roster) ? roster.filter(r=>r && r.userId).map(r=>({...r,userId:String(r.userId)})) : [],[roster]);
+    const safeRoster = useMemo(()=>privatePlanningRoster(roster,own ? team : null,clubRoster),[roster,own,team,clubRoster]);
     const chosenSlots = slots.slice(0,format==="relay" ? 4 : 2);
     const selectedDivision = divisions[format].find(d=>d[0]===divisionCode);
     const division = selectedDivision?.[2] || "";
@@ -328,9 +351,11 @@
         own && h("option",{value:"shared"},"Equipe já compartilhada no app"))),
       mode==="shared" ? team ? h(root.React.Fragment,null,
         h("p",null,team.name + " · " + (team.format==="relay" ? "quarteto" : "dupla") + " · " + team.members.map(m=>m.displayName).join(", ")),
+        h("button",{type:"button",className:"race-button secondary",onClick:()=>setMode("private")},"Combinar participantes com pessoas de fora na simulação privada"),
         h(ForecastPanel,{key:team.id+":"+String(team.dataVersion)+":"+sharedKey,team,shared:true,onReview})) :
         h(Missing,{text:"Escolha uma equipe existente na lista abaixo para calcular com as referências compartilhadas pelos participantes."}) :
         h(root.React.Fragment,null,h("p",{className:"uh-plan-note"},"Este cenário fica nesta tela. Você pode combinar atletas do app com pessoas de fora, sem cadastro ou convite."),
+          own && !team && h("p",{className:"uh-plan-note"},"Para escolher colegas cadastrados, abra uma equipe na lista abaixo e volte à simulação privada. Para calcular agora, escolha Pessoa de fora / sem cadastro e informe o ritmo ou o teste de corrida."),
           h("div",{className:"uh-goal-grid"},field("Formato da prova",h("select",{value:format,onChange:e=>setFormat(e.target.value)},
             h("option",{value:"doubles"},"Dupla"),h("option",{value:"relay"},"Quarteto (revezamento)"))),
           h(DivisionField,{format,value:divisionCode,change:setDivisionCode})),

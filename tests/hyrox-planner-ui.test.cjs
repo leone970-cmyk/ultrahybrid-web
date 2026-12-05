@@ -81,3 +81,25 @@ test("official relay and doubles options change with format, without guessing a 
   assert.ok(labels.includes("Quarteto masculino"));
   assert.ok(!labels.some(s=>s.includes("Quarteto") && s.includes("Pro")));
 });
+test("private mode uses only opened-team members and scoped candidate names, alongside an external athlete",()=>{
+  const team={id:"visible",format:"doubles",name:"Equipe exemplo",members:[
+    {userId:"self",displayName:"Atleta local",performance:null},
+    {userId:"teammate",displayName:"Colega compartilhado",performance:{basis:"individual",runPaceSec:265,source:{}}}
+  ]};
+  const props={team,own:true,roster:[{userId:"self",displayName:"Atleta local",isCurrent:true}],
+    clubRoster:{teamId:"visible",candidates:[{userId:"candidate",displayName:"Colega cadastrado",performance:{basis:"individual",runPaceSec:210}}]},
+    onReview:()=>assert.fail("private simulation must not open shared editor")};
+  const screen=mount("HyroxTeamPlanner",props);
+  screen.field("Onde planejar","private");
+  screen.field("Atleta disponível nesta ficha","teammate");
+  screen.field("Nome ou apelido","Atleta externo");
+  screen.field("Ritmo de corrida no HYROX (m:ss/km)","5:00");
+  assert.match(screen.content(),/Colega compartilhado \+ Atleta externo/);
+  screen.field("Atleta disponível nesta ficha","candidate");
+  assert.match(screen.content(),/Informe um ritmo ou teste para simular com este atleta/);
+  assert.doesNotMatch(screen.content(),/3:30\/km/);
+  const stale=mount("HyroxTeamPlanner",{...props,clubRoster:{...props.clubRoster,teamId:"outra"}});
+  stale.field("Onde planejar","private");
+  assert.doesNotMatch(stale.content(),/Colega cadastrado/);
+  assert.match(stale.content(),/Colega compartilhado/);
+});
