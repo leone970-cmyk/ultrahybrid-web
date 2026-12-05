@@ -13,7 +13,7 @@ const html = fs.readFileSync(path.join(dir,'index.html'),'utf8');
 const packageKey = 'bp-site-v2';
 const scope = 'https://example.test/ultra/';
 const asset = name => new URL(name,scope).href;
-const names = ['hyrox-team-strategy.2bf42277.js','hyrox-planner-ui.a1920f51.js'];
+const names = ['hyrox-team-strategy.2bf42277.js','hyrox-planner-ui.bef0429f.js'];
 const documentWith = (...files) => '<!DOCTYPE html>'+files.map(file=>'<script src="'+file+'"></script>').join('');
 class Reply {
   constructor(body, type='text/html', status=200) {

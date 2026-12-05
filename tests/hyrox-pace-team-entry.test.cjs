@@ -119,6 +119,9 @@ test('Pace mounts the actual shared card with Strava runs, or the category refer
       estFitnessFresh:()=>false, planTrainings:()=>[],raceClock:t=>String(Math.round(t)),
       hyroxLegOrder:()=>stationIds.map(id=>({id,label:id})), EST:{modelVersion:'test'}
     });
+    // The debut card also checks eligible archived runs when no current forecast is available.
+    vm.runInContext(html.slice(html.indexOf('function fitnessRuns('),html.indexOf('function fitnessCity(')),ctx);
+    vm.runInContext(html.slice(html.indexOf('function estActivityFinished('),html.indexOf('function estPreRaceInputs(')),ctx);
     vm.runInContext(html.slice(html.indexOf('function hyroxDebutReference('),html.indexOf('async function bpAdmin(')),ctx);
     const route = ctx.RaceEstimate(props);
     assert.equal(route.tag,ctx.HyroxDebutEstimate);

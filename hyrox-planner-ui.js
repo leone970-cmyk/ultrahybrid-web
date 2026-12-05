@@ -175,6 +175,8 @@
           runOptionLabel(option) + (index===0 ? " (padrão)" : ""))))),
       selected && !choice && h("p",{className:"uh-plan-note"},(selected.sourceLabel || "Referência da ficha disponível.") +
         (measured ? " · Corrida de referência " + clock(selected.performance.runPaceSec) + "/km." : " · Informe um ritmo ou teste para simular com este atleta.")),
+      selected?.ownRunEvidence && (choice ? choice.id==="training" : selected.performance?.sources?.run?.kind==="personal-estimate") &&
+        h("p",{className:"uh-plan-note"},selected.ownRunEvidence),
       (standalone || selected && !measured) && h(root.React.Fragment,null,
         h("div",{className:"uh-person-grid"},standalone && field("Nome ou apelido",h("input",{value:slot.name,maxLength:65,onChange:e=>update({name:e.target.value}),placeholder:"Atleta " + (slot.slot+1)})),
           field("Referência de corrida",h("select",{value:slot.runMode,onChange:e=>update({runMode:e.target.value})},
