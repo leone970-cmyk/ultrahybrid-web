@@ -2,6 +2,20 @@
 
 ## O que foi implementado
 
+### Consultar outras pessoas
+
+A seção **Consultar atletas HYROX**, acima do importador, permite procurar qualquer nome público ou colar o link individual oficial em `results.hyrox.com`. A pessoa pesquisada não precisa ter conta no UltraHybrid nem fazer parte de uma equipe do aplicativo. A cobertura continua sendo a dos perfis e resultados publicados no HYRESULT, com os limites da busca descritos abaixo; a consulta não garante encontrar toda participação oficial.
+
+A lista identifica participantes, evento, divisão, data publicada e tempo final. **Ver tempos** abre o detalhe público com total oficial, colocações, faixa etária, oito corridas, oito estações, Roxzone e penalidades quando informados. Campos ausentes são exibidos como não informados. Nas provas coletivas, a interface identifica que os tempos pertencem à equipe.
+
+Esse componente tem somente ações de leitura (`status`, `search`, `detail`). Não recebe callbacks de salvamento ou navegação para o histórico, não cria um registro de importação, não anexa recuperação/Strava e não envia dados para equipes. Mesmo que a identidade da prova já exista no histórico, **Ver tempos** busca o detalhe público selecionado. O formulário para importar uma prova própria continua em uma seção separada.
+
+Uma comparação opcional usa uma prova já existente no histórico da mesma categoria. Ela lê os tempos sem modificar nenhum dos resultados. A diferença é **tempo do atleta consultado − tempo da referência do histórico**; ausência de uma das parciais não gera diferença, e zero publicado é preservado. A tabela usa o total oficial, enquanto o total sem penalidades verificadas aparece separado para análise. Divisão, percurso e condições podem variar entre as provas.
+
+As respostas são descartadas após troca de sessão/perfil ou desmontagem do componente. O campo começa vazio, a busca é explícita e não há salvamento automático de consultas. O frontend reutiliza o backend `hyrox-results` v6, sem nova migração ou função de escrita.
+
+### Importar uma prova própria
+
 O formulário **Importar resultado da HYROX** preenche o nome do perfil e busca automaticamente ao abrir a seção, depois de verificar a conexão. Também permite pesquisar outro nome ou colar o link individual oficial. A pessoa escolhe a prova, confere os tempos e salva no histórico. Resultados já salvos podem ser abertos diretamente. A leitura de texto colado continua disponível. Há confirmação visível durante a busca, após a leitura e depois que o salvamento termina; erros preservam o rascunho para nova tentativa.
 
 A função Supabase `hyrox-results` autentica a sessão e oferece estes caminhos:
@@ -85,6 +99,14 @@ Execute os testes locais com:
 ```sh
 node --test tests/hyrox-normalize.test.mjs tests/hyrox-handler.test.mjs tests/hyrox-import.test.cjs
 ```
+
+Para a consulta independente e sua separação do histórico:
+
+```sh
+node --test tests/hyrox-lookup.test.cjs tests/hyrox-import.test.cjs
+```
+
+Os 12 testes da consulta usam histórico congelado e callbacks que falham caso haja tentativa de salvar ou abrir o registro local. Cobrem campos ausentes, zero publicado, comparação, cliques repetidos, URLs e troca de sessão/perfil, inclusive a troca de conta com a mesma chave de perfil.
 
 Os testes usam respostas controladas para verificar tempos, campos ausentes, autenticação, CORS, referências, seleção, duplicados e falhas. Eles não são uma execução real do ator. Somente a opção Apify depende de uma coleta da prova. Os dois caminhos exigem sessão válida do aplicativo. Não inserir resultados de teste no histórico real.
 
