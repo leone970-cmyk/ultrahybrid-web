@@ -796,3 +796,161 @@ revoke all on function public.hyrox_team_action(jsonb) from public,anon;
 grant execute on function public.hyrox_team_action(jsonb) to authenticated;
 comment on table hyrox_private.profile_sync_preferences is 'Per-team member-controlled opt-out; persists when a member leaves and is re-added. Never grants access to full profiles.';
 -- END HYROX ROSTER V2 UPGRADE
+
+
+-- BEGIN HYROX ROSTER V3 UPGRADE
+-- Apply this complete section as one migration on an existing v2 project.
+-- The current coach assignment, rather than optional training groups, defines
+-- the peer roster. Protect that assignment before expanding any read scope.
+-- No existing policy, table grant, or protect_training trigger is replaced.
+
+create function hyrox_private.guard_coach_assignment()
+returns trigger language plpgsql security invoker set search_path='' as $$
+begin
+  if new.coach_id is distinct from old.coach_id
+    and not exists(
+      select 1 from pg_catalog.pg_roles r where r.rolname=current_user and (r.rolsuper or r.rolbypassrls)
+    )
+    and not exists(select 1 from public.profiles p where p.id=auth.uid() and p.role='coach') then
+    raise sqlstate '42501' using message='Somente o treinador pode alterar seu vínculo no app.';
+  end if;
+  return new;
+end;
+$$;
+revoke all on function hyrox_private.guard_coach_assignment() from public,anon,authenticated;
+create trigger hyrox_protect_coach_assignment before update of coach_id on public.athlete_data
+  for each row execute function hyrox_private.guard_coach_assignment();
+comment on function hyrox_private.guard_coach_assignment() is 'Protects the current coach relationship from student self-assignment. Invoker rights; existing training-save validation remains unchanged. Administrative BYPASSRLS/superuser writers and authorized coaches retain their existing access.';
+
+create or replace function hyrox_private.roster_candidates(p_actor uuid)
+returns table(user_id uuid,display_name text,can_sync_profile boolean)
+language plpgsql stable security invoker set search_path='' as $$
+declare actor_role text;
+begin
+  select role into actor_role from public.profiles where id=p_actor;
+  if actor_role='coach' then
+    return query select a.id,left(coalesce(nullif(btrim(a.name),''),p.name),80),true
+      from public.athlete_data a join public.profiles p on p.id=a.id join auth.users u on u.id=a.id and not u.is_anonymous
+      where a.coach_id=p_actor and a.id<>p_actor;
+  elsif actor_role='aluno' then
+    return query select a.id,left(coalesce(nullif(btrim(a.name),''),p.name),80),false
+      from public.athlete_data own_data
+      join public.profiles coach on coach.id=own_data.coach_id and coach.role='coach'
+      join public.athlete_data a on a.coach_id=own_data.coach_id and a.id<>p_actor
+      join public.profiles p on p.id=a.id join auth.users u on u.id=a.id and not u.is_anonymous
+      where own_data.id=p_actor;
+  end if;
+end;
+$$;
+comment on function hyrox_private.roster_candidates(uuid) is 'Names and account IDs only within the current protected coach relationship. Peers never gain automatic access to performance summaries or complete athlete profiles.';
+
+-- Only the roster scope label changes in the dispatcher. All addMember
+-- authorization, membership revalidation, locks, limits, opt-out and CAS
+-- behavior remain the reviewed v2 implementation.
+create or replace function hyrox_private.team_action(p_input jsonb)
+returns jsonb language plpgsql volatile security definer set search_path='' as $$
+declare
+  actor uuid:=auth.uid(); action text; v_team_id uuid; target uuid; locked_user uuid; selected record;
+  team hyrox_private.teams%rowtype; result jsonb; candidates jsonb; scope text; disabled boolean; enabled boolean;
+begin
+  if actor is null or coalesce((auth.jwt()->>'is_anonymous')='true',false) or not exists(select 1 from auth.users where id=actor and not is_anonymous) then
+    raise sqlstate 'PT401' using message='Use uma conta cadastrada para acessar as equipes.';
+  end if;
+  if p_input is not null and octet_length(p_input::text)>64000 then raise sqlstate 'PT413' using message='A solicitação excedeu o limite de tamanho.'; end if;
+  action:=hyrox_private.clean_text(p_input->'action',20,'Ação',true);
+  if action in ('roster','addMember','syncProfile','detail') then
+    perform hyrox_private.check_object(p_input,case action when 'addMember' then array['action','teamId','userId'] when 'syncProfile' then array['action','teamId','enabled','consent'] else array['action','teamId'] end,'Solicitação');
+    v_team_id:=hyrox_private.clean_uuid(p_input->'teamId');
+    if action='addMember' then
+      target:=hyrox_private.clean_uuid(p_input->'userId');
+      -- All user locks precede the team lock, in UUID order. This also protects
+      -- the target's 12-team cap when multiple coaches add the same athlete.
+      for locked_user in select distinct x from unnest(array[actor,target]) x order by x loop
+        perform pg_advisory_xact_lock(hashtextextended('hyrox-user:'||locked_user::text,0));
+      end loop;
+    elsif action<>'roster' then perform pg_advisory_xact_lock(hashtextextended('hyrox-user:'||actor::text,0)); end if;
+    if action='roster' then select * into team from hyrox_private.teams t where t.id=v_team_id;
+    else select * into team from hyrox_private.teams t where t.id=v_team_id for update; end if;
+    if not found or not exists(select 1 from hyrox_private.members m where m.team_id=v_team_id and m.user_id=actor) then raise sqlstate 'PT403' using message='Você não participa desta equipe.'; end if;
+    if action in ('roster','addMember') and team.owner_id<>actor then raise sqlstate 'PT403' using message='Somente quem administra a equipe pode adicionar participantes do app.'; end if;
+    if action='roster' then
+      scope:=case when exists(select 1 from public.profiles where id=actor and role='coach') then 'coach_roster'
+        when exists(select 1 from public.athlete_data a join public.profiles p on p.id=a.coach_id and p.role='coach' where a.id=actor) then 'coach_roster_peers' else 'none' end;
+      select coalesce(jsonb_agg(jsonb_build_object('userId',r.user_id,'displayName',r.display_name,
+        'alreadyMember',exists(select 1 from hyrox_private.members m where m.team_id=v_team_id and m.user_id=r.user_id),
+        'canSyncProfile',r.can_sync_profile and not exists(select 1 from hyrox_private.profile_sync_preferences pref where pref.team_id=v_team_id and pref.user_id=r.user_id and pref.disabled)) order by r.display_name,r.user_id),'[]'::jsonb)
+        into candidates from hyrox_private.roster_candidates(actor) r;
+      return jsonb_build_object('userId',actor,'teamId',v_team_id,'scope',scope,'candidates',candidates);
+    elsif action='addMember' then
+      select * into selected from hyrox_private.roster_candidates(actor) where user_id=target;
+      if not found then raise sqlstate 'PT403' using message='Este atleta não pertence a um vínculo atual que permita adicioná-lo. Use convite para participantes externos.'; end if;
+      if not exists(select 1 from hyrox_private.members m where m.team_id=v_team_id and m.user_id=target) then
+        if (select count(*) from hyrox_private.members m where m.team_id=v_team_id)>=(case when team.format='relay' then 4 else 2 end) then raise sqlstate 'PT409' using message='A equipe já está completa.'; end if;
+        if (select count(*) from hyrox_private.members m where m.user_id=target)>=12 then raise sqlstate 'PT429' using message='Este atleta já participa do limite de equipes.'; end if;
+        disabled:=exists(select 1 from hyrox_private.profile_sync_preferences pref where pref.team_id=v_team_id and pref.user_id=target and pref.disabled);
+        insert into hyrox_private.members(team_id,user_id,display_name,sync_mode,sync_status,sync_manager_id)
+          values(v_team_id,target,selected.display_name,case when disabled then 'off' when selected.can_sync_profile then 'coach' else 'pending' end,
+            case when disabled then 'paused' else 'pending' end,case when not disabled and selected.can_sync_profile then actor else null end);
+      end if;
+    elsif action='syncProfile' then
+      if jsonb_typeof(p_input->'enabled') is distinct from 'boolean' then raise sqlstate 'PT400' using message='Informe se deseja sincronizar seu resumo.'; end if;
+      enabled:=(p_input->>'enabled')::boolean;
+      if enabled and p_input->'consent' is distinct from 'true'::jsonb then raise sqlstate 'PT400' using message='Confirme a sincronização dos seus tempos esportivos com a equipe.'; end if;
+      if not enabled and p_input?'consent' and jsonb_typeof(p_input->'consent') not in ('boolean','null') then raise sqlstate 'PT400' using message='Consentimento inválido.'; end if;
+      insert into hyrox_private.profile_sync_preferences(team_id,user_id,disabled) values(v_team_id,actor,not enabled)
+        on conflict on constraint profile_sync_preferences_pkey do update set disabled=excluded.disabled;
+      update hyrox_private.members m set sync_mode=case when enabled then 'self' else 'off' end,sync_status=case when enabled then 'pending' else 'paused' end,
+        sync_manager_id=null,sync_source_version=null,sync_source_kind=null,sync_record_id=null,
+        performance=case when enabled then performance else null end,shared_at=case when enabled then shared_at else null end
+        where m.team_id=v_team_id and m.user_id=actor;
+    end if;
+    perform hyrox_private.refresh_profiles(v_team_id);
+    return hyrox_private.team_document(v_team_id,actor);
+  end if;
+
+  -- Other actions retain the v1 authorization, slots, locks, invite revocation,
+  -- plan ownership and CAS checks. Membership is rechecked by v1 first.
+  if action='plan' then
+    -- Bring authorized sports snapshots current before v1 checks dataVersion.
+    -- A stale save is rejected; refresh and review are still required by the UI.
+    v_team_id:=hyrox_private.clean_uuid(p_input->'teamId');
+    perform pg_advisory_xact_lock(hashtextextended('hyrox-user:'||actor::text,0));
+    select * into team from hyrox_private.teams t where t.id=v_team_id for update;
+    if not found or not exists(select 1 from hyrox_private.members m where m.team_id=v_team_id and m.user_id=actor) then
+      raise sqlstate 'PT403' using message='Você não participa desta equipe.';
+    end if;
+    perform hyrox_private.refresh_profiles(v_team_id);
+  end if;
+  result:=hyrox_private.team_action_v1(p_input);
+  if action in ('share','unshare') then
+    v_team_id:=hyrox_private.clean_uuid(p_input->'teamId');
+    insert into hyrox_private.profile_sync_preferences(team_id,user_id,disabled) values(v_team_id,actor,true)
+      on conflict on constraint profile_sync_preferences_pkey do update set disabled=true;
+    update hyrox_private.members m set sync_mode=case when action='share' then 'manual' else 'off' end,
+      sync_status=case when action='share' then 'shared' else 'paused' end,sync_manager_id=null,sync_source_version=null,sync_source_kind=null,sync_record_id=null
+      where m.team_id=v_team_id and m.user_id=actor;
+  elsif action='leave' then
+    v_team_id:=hyrox_private.clean_uuid(p_input->'teamId');
+    if exists(select 1 from hyrox_private.teams t where t.id=v_team_id) then
+      insert into hyrox_private.profile_sync_preferences(team_id,user_id,disabled) values(v_team_id,actor,true)
+        on conflict on constraint profile_sync_preferences_pkey do update set disabled=true;
+    end if;
+  elsif action='join' and result?'team' then
+    v_team_id:=(result#>>'{team,id}')::uuid;
+    update hyrox_private.members m set sync_mode='off',sync_status='paused' where m.team_id=v_team_id and m.user_id=actor and m.sync_mode='pending'
+      and exists(select 1 from hyrox_private.profile_sync_preferences pref where pref.team_id=v_team_id and pref.user_id=actor and pref.disabled);
+  end if;
+  if result?'team' then
+    v_team_id:=(result#>>'{team,id}')::uuid;
+    perform hyrox_private.refresh_profiles(v_team_id);
+    return hyrox_private.team_document(v_team_id,actor);
+  end if;
+  return result;
+end;
+$$;
+
+revoke all on all functions in schema hyrox_private from public,anon,authenticated;
+grant execute on function hyrox_private.team_action(jsonb) to authenticated;
+-- The public invoker wrapper and its authenticated-only EXECUTE grant are
+-- unchanged; CREATE OR REPLACE above keeps its existing dependency intact.
+-- END HYROX ROSTER V3 UPGRADE

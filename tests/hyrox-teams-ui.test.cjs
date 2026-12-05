@@ -223,12 +223,91 @@ test('owner loads linked athletes and adds a selected athlete directly without a
   assert.match(app.content(app.render()), /Sincronização automática do cadastro/);
 });
 
-test('a peer roster clearly distinguishes direct entry from permission to synchronize another profile', async () => {
+test('the roster renders more than five eligible athletes regardless of remaining team capacity', async () => {
   const team = teamFixture(); team.members = team.members.slice(0, 1);
-  const app = harness({ team, invoke: call => call.body.action === 'roster' ? { data: { userId: ids[0], teamId, scope: 'coach_group', candidates: [{ userId: ids[1], displayName: 'Group Athlete', alreadyMember: false, canSyncProfile: false }] } } : undefined });
-  await app.openTeam(); await flush(); app.render(); app.change('Atleta já cadastrado', ids[1]);
-  assert.match(app.content(app.render()), /poderá ativar a sincronização dos próprios tempos/);
-  assert.equal(app.calls.some(call => call.body.action === 'syncProfile'), false);
+  const eligible = Array.from({ length: 12 }, (_, index) => ({ userId: `40000000-0000-4000-8000-${String(index + 1).padStart(12, '0')}`, displayName: `Fixture Athlete ${index + 1}`, alreadyMember: false, canSyncProfile: false }));
+  const candidates = [{ userId: ids[0], displayName: 'Current Member', alreadyMember: false }, { userId: ids[1], displayName: 'Already Joined', alreadyMember: true }, ...eligible];
+  const app = harness({ team, invoke: call => call.body.action === 'roster' ? { data: { userId: ids[0], teamId, scope: 'coach_roster', candidates } } : undefined });
+  await app.openTeam(); await flush(); app.render();
+  const options = app.nodes(app.input('Atleta já cadastrado')).filter(node => node.type === 'option' && node.props.value);
+  assert.equal(team.capacity - team.members.length, 1);
+  assert.equal(options.length, 12);
+  for (const candidate of eligible) assert.ok(options.some(option => option.props.value === candidate.userId));
+  assert.ok(!options.some(option => [ids[0], ids[1]].includes(option.props.value)));
+});
+
+test('refresh reloads the roster after detail with the same member count and blocks duplicate clicks', async () => {
+  const team = teamFixture(); team.members = team.members.slice(0, 1); let updated = false;
+  const original = { userId: ids[1], displayName: 'Existing Candidate', alreadyMember: false, canSyncProfile: true };
+  const added = { userId: ids[2], displayName: 'New Candidate', alreadyMember: false, canSyncProfile: true };
+  const app = harness({ team, invoke: call => call.body.action === 'roster' ? { data: { userId: ids[0], teamId, scope: 'coach_roster', candidates: updated ? [original, added] : [original] } } : undefined });
+  await app.openTeam(); await flush(); app.render();
+  assert.ok(!app.content(app.render()).includes(added.displayName));
+  updated = true;
+  const before = app.calls.length, refresh = app.button('Atualizar');
+  const first = refresh.props.onClick(), duplicate = refresh.props.onClick();
+  await Promise.all([first, duplicate]); app.render(); await flush(); app.render();
+  assert.deepEqual(app.calls.slice(before).map(call => call.body), [{ action: 'detail', teamId }, { action: 'roster', teamId }]);
+  assert.match(app.content(app.render()), /New Candidate/);
+  assert.equal(app.nodes(app.input('Atleta já cadastrado')).filter(node => node.type === 'option' && node.props.value).length, 2);
+});
+
+test('refresh stops before roster when the account changes during detail', async () => {
+  const team = teamFixture(); team.members = team.members.slice(0, 1); let waiting = false, resolveDetail;
+  const app = harness({ team, invoke: call => {
+    if (call.body.action === 'detail' && waiting) return new Promise(resolve => { resolveDetail = resolve; });
+    if (call.body.action === 'roster') return { data: { userId: ids[0], teamId, scope: 'coach_roster', candidates: [{ userId: ids[1], displayName: 'OLD CANDIDATE', alreadyMember: false }] } };
+  } });
+  await app.openTeam(); await flush(); app.render();
+  const before = app.calls.length; waiting = true;
+  const refreshing = app.button('Atualizar').props.onClick();
+  assert.equal(typeof resolveDetail, 'function');
+  app.switchAccount(ids[2]); app.render(); await flush(); app.render();
+  resolveDetail({ data: { userId: ids[0], team: { ...clone(team), name: 'OLD REFRESHED TEAM' } } });
+  await refreshing; app.render();
+  assert.equal(app.calls.slice(before).filter(call => call.body.action === 'roster').length, 0);
+  assert.ok(!app.content(app.render()).includes('OLD REFRESHED TEAM'));
+  assert.ok(!app.content(app.render()).includes('OLD CANDIDATE'));
+});
+
+test('refresh ignores a late roster response after an account switch', async () => {
+  const team = teamFixture(); team.members = team.members.slice(0, 1); let rosterLoads = 0, resolveRoster;
+  const app = harness({ team, invoke: call => {
+    if (call.body.action !== 'roster') return;
+    if (++rosterLoads === 2) return new Promise(resolve => { resolveRoster = resolve; });
+    return { data: { userId: ids[0], teamId, scope: 'coach_roster', candidates: [] } };
+  } });
+  await app.openTeam(); await flush(); app.render();
+  const refreshing = app.button('Atualizar').props.onClick(); await flush(); app.render();
+  assert.equal(typeof resolveRoster, 'function');
+  app.switchAccount(ids[2]); app.render(); await flush(); app.render();
+  resolveRoster({ data: { userId: ids[0], teamId, scope: 'coach_roster', candidates: [{ userId: ids[1], displayName: 'OLD REFRESHED CANDIDATE', alreadyMember: false }] } });
+  await refreshing; app.render();
+  assert.equal(rosterLoads, 2);
+  assert.ok(!app.content(app.render()).includes('OLD REFRESHED CANDIDATE'));
+  assert.ok(!app.nodes().some(node => node.type === 'option' && node.props.value === ids[1]));
+});
+
+test('refresh uses the returned ownership and capacity before requesting a roster', async () => {
+  for (const change of [team => { team.ownerId = ids[1]; }, team => { team.members.push({ userId: ids[1], displayName: 'New Member', performance: null }); }]) {
+    const team = teamFixture(); team.members = team.members.slice(0, 1); let refreshed = false;
+    const next = clone(team); change(next);
+    const app = harness({ team, invoke: call => call.body.action === 'detail' && refreshed ? { data: { userId: ids[0], team: clone(next) } } : undefined });
+    await app.openTeam(); await flush(); app.render();
+    const before = app.calls.length; refreshed = true;
+    await app.button('Atualizar').props.onClick(); app.render(); await flush(); app.render();
+    assert.deepEqual(app.calls.slice(before).map(call => call.body.action), ['detail']);
+  }
+});
+
+test('a peer roster clearly distinguishes direct entry from permission to synchronize another profile', async () => {
+  for (const scope of ['coach_group', 'coach_roster_peers']) {
+    const team = teamFixture(); team.members = team.members.slice(0, 1);
+    const app = harness({ team, invoke: call => call.body.action === 'roster' ? { data: { userId: ids[0], teamId, scope, candidates: [{ userId: ids[1], displayName: 'Peer Athlete', alreadyMember: false, canSyncProfile: false }] } } : undefined });
+    await app.openTeam(); await flush(); app.render(); app.change('Atleta já cadastrado', ids[1]);
+    assert.match(app.content(app.render()), /poderá ativar a sincronização dos próprios tempos/);
+    assert.equal(app.calls.some(call => call.body.action === 'syncProfile'), false);
+  }
 });
 
 test('a pending roster cannot reveal old-account candidate names after an account switch', async () => {

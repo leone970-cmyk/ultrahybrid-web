@@ -2,26 +2,39 @@
 
 Backend para duplas (`doubles`, duas pessoas) e quartetos (`relay`, quatro pessoas). Os participantes veem resumos esportivos e estratégias salvas na equipe. Pessoas já vinculadas no aplicativo podem ser selecionadas sem código; os convites continuam disponíveis para participantes externos. O resumo pode ser escolhido pela própria pessoa ou sincronizado pelo seu treinador autorizado, com origem identificada e opção de desativação pelo titular. Nenhuma resposta inclui contatos, histórico completo, notas privadas ou dados de saúde.
 
-## Publicação atual — 04/12/2026
+## Correção v3 — todos os atletas do mesmo treinador
+
+A seleção de participantes passa a incluir todos os cadastros esportivos vinculados ao mesmo treinador, mesmo quando não participam de um grupo de treino. Para um aluno, o novo escopo é `coach_roster_peers`: são retornados somente ID, nome e indicadores de participação/sincronização, sempre com `canSyncProfile: false`. O aluno pode selecionar a pessoa sem código, mas o resumo esportivo dela permanece pendente até uma autorização própria. O escopo do treinador continua sendo `coach_roster`.
+
+A migração v3 acrescenta um guard de `coach_id` antes de ampliar a lista. Alunos não podem alterar o próprio vínculo para descobrir cadastros de outro treinador. O guard usa direitos do chamador, preserva administradores/serviço com privilégios PostgreSQL e treinadores autorizados, e não substitui o trigger `protect_training` existente. Salvamentos normais de resultados continuam sujeitos à validação original de versão e payload.
+
+**Estado da correção:** aplicada como `include_all_coach_linked_hyrox_members`, versão real `20261205014747`. O banco confirmou o novo escopo, a coexistência dos dois triggers e a manutenção das permissões privadas. A consulta agregada de produção confirmou a cobertura dos demais cadastros vinculados ao treinador, mantendo zero autorização de sincronização automática entre colegas. Não foram adicionados ou removidos integrantes de equipes reais.
+
+O botão geral **Atualizar** agora consulta a equipe e depois recarrega os atletas disponíveis, mesmo quando a quantidade de integrantes não muda. A interface mostra a quantidade de candidatos e continua retirando da seleção quem já está na equipe. A validação final passou em **223 testes, sem falhas ou skips**, incluindo os 64 testes backend, além da compilação dos quatro scripts inline.
+
+A seção completa `-- BEGIN HYROX ROSTER V3 UPGRADE` até `-- END HYROX ROSTER V3 UPGRADE` permanece no arquivo para reprodução do upgrade. Não reaplicar a base, o trecho v2 ou o trecho v3 neste projeto. A função Edge v2 é compatível com o novo escopo e não precisou de alteração de código.
+
+## Publicação confirmada — 04/12/2026
 
 - Projeto Supabase: `yijsgmunsqlqnvbincsy`.
 - Migração inicial aplicada: `add_hyrox_shared_teams`, versão real `20261204215910`.
 - Upgrade aplicado: `add_hyrox_roster_profile_sync`, versão real `20261204230002`, confirmado no histórico do banco.
+- Correção da lista aplicada: `include_all_coach_linked_hyrox_members`, versão real `20261205014747`.
 - Edge Function `hyrox-teams`: publicada, estado `ACTIVE`, versão `2`, `verify_jwt: true`.
 - Hash do bundle v2 publicado: `df1e3e36bc354f7b1d5cfcdd2631602bc0239473dd96467e8f2ee7a044e0fd66`.
 - Interface, modelo e estilos presentes nos componentes e embutidos no `index.html` preparado para a publicação do frontend.
 
-As duas migrações já foram aplicadas neste projeto. A revisão de atletas existentes corresponde à seção incremental delimitada por `-- BEGIN HYROX ROSTER V2 UPGRADE` e `-- END HYROX ROSTER V2 UPGRADE`. Essa separação permite reproduzir o upgrade de uma instalação v1 sem recriar tabelas. Não reaplicar o arquivo inteiro ou repetir o upgrade no projeto atual; novas mudanças devem usar outra migração.
+As três migrações acima já foram aplicadas neste projeto. Os trechos v2 e v3 são mantidos para reproduzir upgrades de instalações antigas sem recriar tabelas. A regra atual deste código é a v3 descrita primeiro neste documento; a restrição antiga a grupos de treino foi substituída pelo vínculo protegido com o treinador.
 
 ## Arquivos
 
-- `supabase/schema/hyrox_teams.sql`: base `add_hyrox_shared_teams` já aplicada e upgrade incremental v2 de seleção/sincronização de atletas vinculados.
+- `supabase/schema/hyrox_teams.sql`: base e upgrade v2 já aplicados, seguidos pelo incremental v3 de proteção do vínculo e lista completa dos atletas do mesmo treinador.
 - `supabase/functions/hyrox-teams/index.ts`: entrada da Edge Function.
 - `supabase/functions/hyrox-teams/handler.mjs`: autenticação, CORS, limites e chamada da RPC com o JWT do usuário.
 - `supabase/functions/hyrox-teams/validation.mjs`: validação dos contratos.
 - `tests/hyrox-teams.test.mjs`: testes do handler e dos contratos.
 - `tests/hyrox-teams-db.test.mjs`: testes de SQL/permissões em PostgreSQL local descartável, via PGlite.
-- `tests/hyrox-team-roster-db.test.mjs`: testes locais de roster, autorização da sincronização, opt-out e upgrade de dados existentes de v1 para v2.
+- `tests/hyrox-team-roster-db.test.mjs`: testes locais de roster, proteção do vínculo, autorização da sincronização, opt-out e upgrades que preservam os dados existentes.
 - `components/hyrox-team-model.js`: modelo puro de sugestões, embutido pelo frontend como função global.
 - `tests/hyrox-team-model.test.cjs`: testes do modelo de sugestões e sua compatibilidade com o contrato do backend.
 - `components/hyrox-teams-ui.js`: componentes `HyroxTeams` e `HyroxTeamPlanEditor`, conversão explícita do resultado selecionado para snapshot e chamada autenticada da Edge Function.
@@ -93,22 +106,24 @@ Ao remover um participante, o administrador também revoga todos os convites pen
 
 ## Selecionar atletas existentes e sincronizar o resumo
 
-Não existe diretório global. O servidor determina o vínculo a partir de `public.profiles`, `public.athlete_data` e `public.coach_groups`, sem modificar suas políticas:
+Não existe diretório global. O servidor determina o vínculo atual a partir de `public.profiles` e `public.athlete_data`, sem modificar suas políticas. Grupos de treino são opcionais e não filtram a seleção HYROX:
 
 - `coach_roster`: o administrador tem `profiles.role='coach'`; aparecem somente atletas cujo `athlete_data.coach_id` aponta atualmente para ele.
-- `coach_group`: o administrador é aluno; os candidatos precisam pertencer a um grupo criado pelo treinador que contenha ambos. O `coach_id` atual de ambos também precisa coincidir com esse treinador. Ter apenas o mesmo `coach_id` não é suficiente para expor colegas.
+- `coach_roster_peers`: o administrador é aluno; aparecem todos os atletas com o mesmo `coach_id` atual, desde que esse perfil seja de um treinador. A v3 impede a autoatribuição de `coach_id` pelo aluno antes de habilitar esse escopo. Não é necessário pertencer ao mesmo grupo de treino.
 - `none`: nenhum vínculo permite listar candidatos. Convites externos continuam disponíveis.
 
 ```js
 // { action: 'roster', teamId }
 {
   userId, teamId,
-  scope: 'coach_roster', // 'coach_roster' | 'coach_group' | 'none'
+  scope: 'coach_roster', // 'coach_roster' | 'coach_roster_peers' | 'none'
   candidates: [{ userId, displayName, alreadyMember, canSyncProfile }]
 }
 ```
 
-`addMember` aceita somente `teamId` e o `userId` selecionado. O servidor revalida o vínculo, a lotação e o limite de equipes do alvo. O nome vem do cadastro existente; o cliente não envia um perfil, resumo ou identidade substituta. O treinador pode habilitar o resumo automático de um atleta sob sua gestão. Um colega de grupo pode adicioná-lo sem código, mas não recebe acesso ao seu perfil privado: o resumo fica pendente até uma ação autorizada do titular. A autorização de compartilhar em outra equipe não é reutilizada.
+`addMember` aceita somente `teamId` e o `userId` selecionado. O servidor revalida o vínculo, a lotação e o limite de equipes do alvo. O nome vem do cadastro existente; o cliente não envia um perfil, resumo ou identidade substituta. O treinador pode habilitar o resumo automático de um atleta sob sua gestão. Um atleta do mesmo treinador pode adicioná-lo sem código, mas não recebe acesso ao seu perfil privado: o resumo fica pendente até uma ação autorizada do titular. A autorização de compartilhar em outra equipe não é reutilizada.
+
+Não há limite de cinco pessoas na lista. O backend retorna todos os candidatos elegíveis, inclusive os já adicionados com `alreadyMember: true`; a interface remove os já participantes do seletor. Ausência de tempos HYROX, payload esportivo vazio e opt-out não ocultam um cadastro elegível. O próprio usuário, contas anônimas, cadastros sem conta/registro esportivo e pessoas vinculadas a outro treinador não entram nesse seletor. Um treinador que tenha registro esportivo próprio no mesmo vínculo também pode aparecer como candidato para o aluno, sempre sem sincronização automática de seus dados.
 
 Cada participante recebe metadados de origem, separados dos tempos:
 
@@ -232,6 +247,8 @@ O modelo retorna `strategy.status: 'draft'` e mantém `targetSec`, `roxzoneSec` 
 
 As tabelas ficam em `hyrox_private`, com RLS habilitada e sem privilégios diretos para `anon` ou `authenticated`. A v2 acrescenta `profile_sync_preferences` às quatro tabelas originais. A função pública `hyrox_team_action` é `SECURITY INVOKER`; chama um único ponto de entrada privado `SECURITY DEFINER`, com `search_path=''`. Esse dispatcher verifica a identidade, conta existente não anônima, participação e autoria antes de cada operação. As regras v1 permanecem num helper privado sem execução pelos clientes. Todos os objetos usados são qualificados. Helpers privados não recebem `EXECUTE` dos clientes.
 
+O trigger v3 `hyrox_protect_coach_assignment` executa a função privada `guard_coach_assignment` como `SECURITY INVOKER`, com `search_path=''`. Uma mudança de `coach_id` exige um treinador autenticado ou um papel PostgreSQL administrativo com `rolsuper`/`rolbypassrls`; alegar esse papel no JSON do JWT não altera o papel efetivo do banco. As políticas existentes continuam determinando quais linhas podem ser alteradas. O trigger original `protect_training` permanece intacto. Qualquer futuro writer privilegiado que altere vínculos deve validar a autorização no próprio endpoint, pois operações administrativas legítimas são preservadas.
+
 Os limites de participantes e o consumo do convite são verificados e gravados na mesma transação, sob bloqueio da linha da equipe. Um bloqueio por usuário serializa criação/aceite para aplicar o limite de 12 equipes por conta. O limite é de dez estratégias por autor/equipe, dez convites por hora/equipe e até dez convites ativos. A Edge Function também limita rajadas a 40 solicitações/minuto/usuário por instância; essa limitação não é global e não substitui os limites do banco.
 
 Na inclusão direta, os bloqueios de usuário do administrador e do alvo são adquiridos em ordem de UUID antes do bloqueio da equipe. A mesma ordem de usuário antes de equipe é preservada no aceite por código. Isso protege o limite de 12 equipes do alvo e evita inverter os bloqueios entre `join` e `addMember`.
@@ -240,13 +257,13 @@ Convites consumidos/revogados e códigos incorretos não revelam dados da equipe
 
 ## Aplicação e configuração
 
-1. A base e o upgrade constam como `20261204215910_add_hyrox_shared_teams` e `20261204230002_add_hyrox_roster_profile_sync`. Preservar esses registros reais e criar novas migrações para evoluções futuras.
+1. A base, o primeiro upgrade e a correção da lista constam como `20261204215910_add_hyrox_shared_teams`, `20261204230002_add_hyrox_roster_profile_sync` e `20261205014747_include_all_coach_linked_hyrox_members`. Preservar esses registros. Em outro projeto ainda na v2, aplicar somente o trecho incremental v3 completo como uma nova migração, sem reaplicar os anteriores.
 2. Os quatro arquivos de `supabase/functions/hyrox-teams` compõem a função `hyrox-teams` v2 já publicada. O gateway está configurado com `verify_jwt: true`; o handler também verifica a sessão diretamente com o serviço Auth.
 3. Usar as variáveis padrão `SUPABASE_URL` e a chave pública: `SUPABASE_PUBLISHABLE_KEYS` quando disponível, com fallback para `SUPABASE_ANON_KEY`. Nenhum segredo de Apify ou chave de serviço é necessário para equipes.
 4. CORS aceita `https://ultrahybrid.com.br`, `https://www.ultrahybrid.com.br` e `https://leone970-cmyk.github.io`. Se houver outro domínio autorizado, configurar `APP_URL` ou `APP_ORIGINS` (lista separada por vírgulas, somente HTTPS).
 5. O frontend integra `HyroxTeams` nas áreas HYROX e Pace. Ao atualizar os componentes, usar `scripts/embed-hyrox-teams.py` e publicar o `index.html` resultante. A interface mostra consentimento, resumo compartilhado, código copiado, estratégia desatualizada e mensagens de sucesso/erro.
 
-O SQL depende de `pgcrypto` em `extensions` e de `auth.users.is_anonymous`, ambos conferidos nos metadados do projeto de destino. A implementação não altera tabelas ou políticas existentes do aplicativo.
+O SQL depende de `pgcrypto` em `extensions` e de `auth.users.is_anonymous`, ambos conferidos nos metadados do projeto de destino. A v3 acrescenta somente o guard de vínculo em `athlete_data` e substitui as funções privadas de roster/dispatcher; preserva os dados, as políticas, os grants e a validação existente dos salvamentos.
 
 ### Verificação após o upgrade v2
 
@@ -305,7 +322,9 @@ O modelo tem mais dez testes: confirmação/completude, bloqueio de resultados c
 
 A suíte de interface cobre perfil próprio e carregamento sob demanda, bloqueio de operações duplicadas/respostas tardias, consentimento renovado após mudanças, natureza coletiva dos resultados, CAS original, limpeza ao trocar conta, edição de alocações/tempos desconhecidos, recusa de tempos inválidos, roster e sincronização própria. Os testes de UI são mantidos junto aos componentes do frontend.
 
-A suíte v2 acrescenta 22 entradas passantes: 20 casos de vínculo/sincronização dentro de uma suíte e um teste independente de upgrade. Verifica seleção revalidada, ausência de diretório global, whitelist esportiva, referências excluídas/coletivas ignoradas, fallback registrado, pendência de peers, opt-out persistente, perdas de vínculo, limites do alvo, ausência de mudanças materiais por notas/saúde e CAS antes do salvamento. O teste de upgrade aplica v1, cria dados fictícios, aplica só o incremental e confirma preservação de `dataVersion`, `updatedAt`, `sharedAt`, resumo e conteúdo/versões/estado dos planos existentes. Handler e duas suítes de banco totalizam 61 entradas passantes; essa contagem não inclui modelo, UI ou demais testes HYROX/Strava.
+A suíte de roster atual tem 25 entradas passantes: 22 casos de vínculo/sincronização dentro de uma suíte e dois testes independentes de upgrade. Verifica a inclusão de alunos sem grupo, seleção revalidada, ausência de diretório global, whitelist esportiva, referências excluídas/coletivas ignoradas, fallback registrado, pendência de peers, opt-out persistente, perdas de vínculo, limites do alvo, ausência de mudanças materiais por notas/saúde e CAS antes do salvamento. Também comprova que aluno não altera vínculo, ID ou papel por UPDATE/INSERT/UPSERT, que alegar `service_role` no JWT não concede o papel real do banco e que administradores/serviço legítimos continuam funcionando. O `protect_training` original é reproduzido literalmente nas fixtures locais: salvamentos normais funcionam, versões inválidas e mudanças indevidas de treino continuam recusadas.
+
+Os testes de upgrade criam somente dados fictícios locais. Um parte da v1; outro parte da v2 e aplica apenas o trecho incremental v3. Confirmam preservação dos participantes, preferências, convites, `dataVersion`, `updatedAt`, `sharedAt`, resumos, conteúdo/versões/estado dos planos, RLS, grants e trigger original. Handler e duas suítes de banco totalizam **64 entradas passantes**, sem falhas ou skips; essa contagem não inclui modelo, UI ou demais testes HYROX/Strava.
 
 PGlite opera numa única conexão. Os testes comprovam as regras transacionais e de autorização, mas não simulam duas sessões concorrentes do PostgreSQL de produção. A proteção de concorrência depende dos bloqueios explícitos revisados no SQL. Nenhum teste escreve fixtures ou cria usuários no projeto real.
 

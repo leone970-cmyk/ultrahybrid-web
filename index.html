@@ -1720,6 +1720,14 @@ function HyroxTeams({ db, contextKey = "" }) {
   const shareFingerprint = JSON.stringify({ contextKey, teamId: team?.id, source, performance: source === "manual" ? manual : selected ? hyroxTeamSnapshot(selected) : null, sharedContext });
   useEffect(() => { setConsent(false); consentAccepted.current = null; }, [shareFingerprint]);
   const openTeam = async id => { resetTeamTools(); await run("detail", { teamId: id }); };
+  const refresh = async () => {
+    if (!team) return run("list", {}, "Equipes atualizadas.");
+    const session = ctxNow(), context = contextKey, request = serial.current + 1;
+    const response = await run("detail", { teamId: team.id }, "Equipe atualizada.");
+    const updatedTeam = response?.team;
+    if (!updatedTeam || !mounted.current || serial.current !== request || !ctxOk(session) || owner.current !== context || updatedTeam.ownerId !== LS_USER.id || updatedTeam.members.length >= updatedTeam.capacity) return response;
+    return run("roster", { teamId: updatedTeam.id }, "Equipe e lista de atletas atualizadas.");
+  };
   const choosePlan = plan => { setEditor({ ...plan, key: Date.now(), dataVersion: team.dataVersion, strategy: { ...JSON.parse(JSON.stringify(plan.strategy)), ...(plan.stale ? { status: "draft" } : {}) } }); announce(""); };
   const share = async event => {
     event.preventDefault(); if (!consent || !team) return;
@@ -1770,7 +1778,7 @@ function HyroxTeams({ db, contextKey = "" }) {
     h("summary", null, "Duplas e quartetos"),
     !own ? h("p", { className: "tool-note" }, "Entre na sua conta e abra seu próprio perfil para criar uma equipe ou aceitar um convite.") : h(React.Fragment, null,
       h("p", { className: "tool-note" }, "Juntem os dados de cada pessoa, comparem as etapas e montem alternativas de estratégia que aparecem para todos da equipe."),
-      h("div", { className: "hx-team-actions" }, h("button", { className: "race-button secondary", type: "button", disabled: !!busy, onClick: () => team ? run("detail", { teamId: team.id }, "Equipe atualizada.") : run("list", {}, "Equipes atualizadas.") }, busy === "list" || busy === "detail" ? "Atualizando…" : "Atualizar"), team && h("button", { className: "text-toggle", type: "button", disabled: !!busy, onClick: () => { setTeam(null); resetTeamTools(); announce(""); } }, "Ver minhas equipes")),
+      h("div", { className: "hx-team-actions" }, h("button", { className: "race-button secondary", type: "button", disabled: !!busy, onClick: refresh }, busy === "list" || busy === "detail" || busy === "roster" ? "Atualizando…" : "Atualizar"), team && h("button", { className: "text-toggle", type: "button", disabled: !!busy, onClick: () => { setTeam(null); resetTeamTools(); announce(""); } }, "Ver minhas equipes")),
       !team ? h(React.Fragment, null,
         teams.length > 0 && h("ul", { className: "hx-result-list" }, teams.map(item => h("li", { key: item.id }, h("div", null, h("strong", null, item.name), h("span", null, (item.format === "relay" ? "Quarteto" : "Dupla") + " · " + item.memberCount + "/" + item.capacity + " participantes")), h("button", { className: "race-button secondary", disabled: !!busy, onClick: () => openTeam(item.id) }, "Abrir equipe")))),
         h("label", { className: "tool-field" }, "Seu nome para a equipe", h("input", { value: displayName, maxLength: 80, onChange: event => setDisplayName(event.target.value) })),
@@ -1786,9 +1794,10 @@ function HyroxTeams({ db, contextKey = "" }) {
         isOwner && h("section", { className: "hx-team-roster" },
           h("h5", null, "Adicionar da minha equipe no app"),
           team.members.length >= team.capacity ? h("p", { className: "tool-note small" }, "A equipe está completa.") : h(React.Fragment, null,
-            h("p", { className: "tool-note small" }, "Escolha uma pessoa já vinculada a você no cadastro do app. Ela entra diretamente, sem receber ou copiar um código."),
+            h("p", { className: "tool-note small" }, "Escolha uma pessoa cadastrada com o mesmo treinador. A lista inclui atletas fora dos grupos de treino. Ela entra diretamente, sem receber ou copiar um código."),
             busy === "roster" && h("p", { className: "tool-note small", role: "status" }, "Buscando os atletas da sua equipe…"),
-            roster && candidates.length === 0 && h("p", { className: "tool-note small" }, roster.scope === "none" ? "Ainda não há um grupo cadastrado que permita adicionar colegas por este perfil. Confira os vínculos da equipe no painel do coach." : "Todos os atletas disponíveis já estão nesta equipe ou não há outros cadastros vinculados."),
+            roster && candidates.length === 0 && h("p", { className: "tool-note small" }, roster.scope === "none" ? "Não encontramos um vínculo válido com o treinador neste perfil. Confira o cadastro no painel do coach." : "Todos os atletas disponíveis já estão nesta equipe ou não há outros cadastros vinculados."),
+            roster && candidates.length > 0 && h("p", { className: "tool-note small" }, candidates.length + (candidates.length === 1 ? " atleta disponível para adicionar." : " atletas disponíveis para adicionar.")),
             candidates.length > 0 && h("form", { onSubmit: addExistingMember },
               h("label", { className: "tool-field" }, "Atleta já cadastrado", h("select", { value: chosenMember ? selectedMember : "", disabled: !!busy, onChange: event => setSelectedMember(event.target.value) },
                 h("option", { value: "" }, "Escolher atleta da equipe"), candidates.map(candidate => h("option", { key: candidate.userId, value: candidate.userId }, candidate.displayName)))),

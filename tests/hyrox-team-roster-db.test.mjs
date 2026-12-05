@@ -49,12 +49,11 @@ const getMember = (team, userId) => {
 };
 const noPrivatePayload = value => assert.ok(!JSON.stringify(value).includes('PRIVATE_'), 'A response leaked a field outside the sports whitelist');
 
-test('existing athlete roster and profile sync authorization in local PostgreSQL', { skip: !PGlite && 'Install temporary @electric-sql/pglite and set HYROX_PGLITE_ROOT; production is never used.' }, async t => {
-  const db = new PGlite({ extensions: { pgcrypto } });
-  t.after(() => db.close());
+async function bootstrapApp(db) {
   await db.exec(`
     create role anon;
     create role authenticated;
+    create role service_role bypassrls;
     create schema auth;
     create schema extensions;
     create extension pgcrypto with schema extensions;
@@ -65,7 +64,10 @@ test('existing athlete roster and profile sync authorization in local PostgreSQL
     create function auth.jwt() returns jsonb language sql stable as $$
       select coalesce(nullif(current_setting('request.jwt.claims', true),'')::jsonb,'{}'::jsonb)
     $$;
-    grant usage on schema auth to anon, authenticated;
+    create function auth.role() returns text language sql stable as $$
+      select auth.jwt()->>'role'
+    $$;
+    grant usage on schema auth to anon, authenticated, service_role;
     create table public.profiles(
       id uuid primary key references auth.users(id) on delete cascade,
       name text not null,
@@ -92,9 +94,10 @@ test('existing athlete roster and profile sync authorization in local PostgreSQL
     alter table public.profiles enable row level security;
     alter table public.athlete_data enable row level security;
     alter table public.coach_groups enable row level security;
-    grant select on public.profiles to authenticated;
-    grant select,update on public.athlete_data to authenticated;
+    -- Keep table grants permissive here so mutation tests exercise RLS itself.
+    grant select,insert,update,delete on public.profiles,public.athlete_data to authenticated;
     grant select,insert,update,delete on public.coach_groups to authenticated;
+    grant all on public.profiles,public.athlete_data,public.coach_groups to service_role;
     create policy own_profile on public.profiles for select to authenticated using(id=auth.uid());
     create policy assigned_read on public.athlete_data for select to authenticated using(
       id=auth.uid() or (coach_id=auth.uid() and exists(select 1 from public.profiles where id=auth.uid() and role='coach'))
@@ -109,7 +112,30 @@ test('existing athlete roster and profile sync authorization in local PostgreSQL
     ) with check(
       coach_id=auth.uid() and exists(select 1 from public.profiles where id=auth.uid() and role='coach')
     );
+    -- Literal existing guard, supplied as read-only production metadata.
+    -- The new coach-assignment guard must coexist with this validation.
+    create function public.guard_athlete_update() returns trigger
+    language plpgsql security invoker set search_path=public as $$
+    begin
+      if new.version<>old.version+1 then raise exception 'Invalid version'; end if;
+      if auth.uid()=old.id
+        and not exists(select 1 from public.profiles where id=auth.uid() and role='coach')
+        and (new.payload-array['done','notes','prs','hyrox','nextChallenge','fitness','lesao'])
+          is distinct from (old.payload-array['done','notes','prs','hyrox','nextChallenge','fitness','lesao']) then
+        raise exception 'Aluno pode alterar somente seus resultados';
+      end if;
+      return new;
+    end;
+    $$;
+    create trigger protect_training before update on public.athlete_data
+      for each row execute function public.guard_athlete_update();
   `);
+}
+
+test('existing athlete roster and profile sync authorization in local PostgreSQL', { skip: !PGlite && 'Install temporary @electric-sql/pglite and set HYROX_PGLITE_ROOT; production is never used.' }, async t => {
+  const db = new PGlite({ extensions: { pgcrypto } });
+  t.after(() => db.close());
+  await bootstrapApp(db);
   const sourceByUser = new Map();
   for (const [name, id] of Object.entries(users)) {
     await db.query('insert into auth.users(id,is_anonymous) values($1,$2)', [id, name === 'anonymous']);
@@ -337,20 +363,26 @@ test('existing athlete roster and profile sync authorization in local PostgreSQL
     coachTeam = (await action(users.athleteA, { action: 'syncProfile', teamId: coachTeam.id, enabled: true, consent: true })).team;
   });
 
-  await t.test('peer roster is limited to current coach-established groups and never grants profile reads', async () => {
+  await t.test('peer roster includes every current same-coach account, independently of optional groups, without profile reads', async () => {
     peerTeam = await create(users.athleteA, 'Local peer roster');
     const roster = await action(users.athleteA, { action: 'roster', teamId: peerTeam.id });
-    assert.equal(roster.scope, 'coach_group');
-    assert.deepEqual(roster.candidates.map(c => c.userId).sort(), [users.athleteB, users.athleteC].sort());
+    assert.equal(roster.scope, 'coach_roster_peers');
+    assert.deepEqual(roster.candidates.map(c => c.userId).sort(), [users.coachA, users.athleteB, users.athleteC, users.ungrouped].sort());
     assert.ok(roster.candidates.every(c => c.canSyncProfile === false));
+    for (const candidate of roster.candidates) assert.deepEqual(Object.keys(candidate).sort(), ['alreadyMember', 'canSyncProfile', 'displayName', 'userId']);
     noPrivatePayload(roster);
     await identity(users.athleteA);
     assert.deepEqual((await db.query('select payload from public.athlete_data where id=$1', [users.athleteB])).rows, []);
-    await failCode(action(users.athleteA, { action: 'addMember', teamId: peerTeam.id, userId: users.ungrouped }), 'PT403');
+    assert.deepEqual((await db.query('select payload from public.athlete_data where id=$1', [users.ungrouped])).rows, []);
+    peerTeam = (await action(users.athleteA, { action: 'addMember', teamId: peerTeam.id, userId: users.ungrouped })).team;
+    assert.equal(getMember(peerTeam, users.ungrouped).sync.mode, 'pending');
+    assert.equal(getMember(peerTeam, users.ungrouped).performance, null);
     await failCode(action(users.athleteA, { action: 'addMember', teamId: peerTeam.id, userId: users.foreign }), 'PT403');
+    await failCode(action(users.athleteA, { action: 'addMember', teamId: peerTeam.id, userId: users.unrelated }), 'PT403');
+    await failCode(action(users.athleteA, { action: 'addMember', teamId: peerTeam.id, userId: users.athleteA }), 'PT403');
   });
 
-  await t.test('a peer adds existing group members without a code but cannot reuse snapshots shared in another team', async () => {
+  await t.test('a peer adds existing linked accounts without a code but cannot reuse snapshots shared in another team', async () => {
     peerTeam = (await action(users.athleteA, { action: 'addMember', teamId: peerTeam.id, userId: users.athleteB })).team;
     let member = getMember(peerTeam, users.athleteB);
     assert.equal(member.performance, null);
@@ -365,28 +397,54 @@ test('existing athlete roster and profile sync authorization in local PostgreSQL
     noPrivatePayload(peerTeam);
   });
 
-  await t.test('assigning a coach ID alone cannot manufacture a group roster', async () => {
+  await t.test('an athlete cannot forge a coach relationship, identity or role to enumerate another roster', async () => {
     ungroupedTeam = await create(users.ungrouped, 'Local ungrouped athlete', 'doubles');
     let roster = await action(users.ungrouped, { action: 'roster', teamId: ungroupedTeam.id });
-    assert.equal(roster.scope, 'none');
-    assert.deepEqual(roster.candidates, []);
-    // Existing RLS permits this own-row update; it must not become authorization
-    // to enumerate the new coach's other athletes through the team endpoint.
+    assert.equal(roster.scope, 'coach_roster_peers');
+    assert.deepEqual(roster.candidates.map(c => c.userId).sort(), [users.coachA, users.athleteA, users.athleteB, users.athleteC].sort());
+    // The own-row RLS branch remains permissive for training updates, but the
+    // new database trigger makes its coach binding authoritative for rosters.
     await identity(users.ungrouped);
-    await db.query('update public.athlete_data set coach_id=$2 where id=$1', [users.ungrouped, users.coachB]);
+    await failCode(db.query('update public.athlete_data set coach_id=$2,version=version+1 where id=$1', [users.ungrouped, users.coachB]), '42501');
+    await failCode(db.query('update public.athlete_data set id=$2,version=version+1 where id=$1', [users.ungrouped, users.unrelated]), '42501');
+    await failCode(db.query("insert into public.athlete_data(id,coach_id,name,payload,version) values($1,$2,'Local forged insert','{}',1)", [users.unrelated, users.coachB]), '42501');
+    await failCode(db.query("insert into public.athlete_data(id,coach_id,name,payload,version) values($1,$2,'Local forged upsert','{}',1) on conflict(id) do update set coach_id=excluded.coach_id,version=athlete_data.version+1", [users.ungrouped, users.coachB]), '42501');
+    assert.deepEqual((await db.query("update public.profiles set role='coach' where id=$1 returning id", [users.ungrouped])).rows, []);
+    assert.equal((await db.query('select role from public.profiles where id=$1', [users.ungrouped])).rows[0].role, 'aluno');
     roster = await action(users.ungrouped, { action: 'roster', teamId: ungroupedTeam.id });
+    assert.equal(roster.scope, 'coach_roster_peers');
+    assert.ok(!roster.candidates.some(c => c.userId === users.foreign));
+    await failCode(action(users.ungrouped, { action: 'addMember', teamId: ungroupedTeam.id, userId: users.foreign }), 'PT403');
+    const stored = (await admin('select coach_id from public.athlete_data where id=$1', [users.ungrouped])).rows[0];
+    assert.equal(stored.coach_id, users.coachA);
+  });
+
+  await t.test('the coach assignment guard preserves normal versioned training saves and the existing training restrictions', async () => {
+    await identity(users.ungrouped);
+    const before = (await db.query('select version from public.athlete_data where id=$1', [users.ungrouped])).rows[0].version;
+    const saved = (await db.query("update public.athlete_data set payload=jsonb_set(payload,'{done}','{\"local\":true}'::jsonb,true),coach_id=coach_id,version=version+1 where id=$1 returning version,coach_id,payload->'done' as done", [users.ungrouped])).rows[0];
+    assert.equal(saved.version, before + 1);
+    assert.equal(saved.coach_id, users.coachA);
+    assert.deepEqual(saved.done, { local: true });
+    await assert.rejects(db.query("update public.athlete_data set payload=payload||'{\"done\":{}}'::jsonb where id=$1", [users.ungrouped]), /Invalid version/);
+    await assert.rejects(db.query("update public.athlete_data set payload=payload||'{\"trainingPrescription\":\"forbidden\"}'::jsonb,version=version+1 where id=$1", [users.ungrouped]), /Aluno pode alterar somente seus resultados/);
+    assert.equal((await db.query('select version from public.athlete_data where id=$1', [users.ungrouped])).rows[0].version, before + 1);
+  });
+
+  await t.test('an account without an assigned athlete row has no implicit roster or direct-add permission', async () => {
+    const team = await create(users.unrelated, 'Local account without an athlete row', 'doubles');
+    const roster = await action(users.unrelated, { action: 'roster', teamId: team.id });
     assert.equal(roster.scope, 'none');
     assert.deepEqual(roster.candidates, []);
-    await failCode(action(users.ungrouped, { action: 'addMember', teamId: ungroupedTeam.id, userId: users.foreign }), 'PT403');
-    await admin('update public.athlete_data set coach_id=$2 where id=$1', [users.ungrouped, users.coachA]);
+    await failCode(action(users.unrelated, { action: 'addMember', teamId: team.id, userId: users.athleteA }), 'PT403');
   });
 
   await t.test('membership eligibility is rechecked at selection time instead of trusting an old roster response', async () => {
     const before = await action(users.athleteA, { action: 'roster', teamId: peerTeam.id });
     assert.ok(before.candidates.some(c => c.userId === users.athleteC));
-    await admin('update public.coach_groups set members=array_remove(members,$2::uuid) where id=$1', [groupId, users.athleteC]);
+    await admin('update public.athlete_data set coach_id=$2,version=version+1 where id=$1', [users.athleteC, users.coachB]);
     await failCode(action(users.athleteA, { action: 'addMember', teamId: peerTeam.id, userId: users.athleteC }), 'PT403');
-    await admin('update public.coach_groups set members=array_append(members,$2::uuid) where id=$1', [groupId, users.athleteC]);
+    await admin('update public.athlete_data set coach_id=$2,version=version+1 where id=$1', [users.athleteC, users.coachA]);
   });
 
   await t.test('loss of the coach relationship withdraws managed data while independent self-sync remains valid', async () => {
@@ -506,4 +564,111 @@ test('upgrading existing v1 teams preserves shared data and strategy versions', 
   assert.equal(getMember(after, partner).sync.mode, 'pending');
   assert.equal(getMember(after, partner).sync.status, 'pending');
   assert.deepEqual(after.plans, before.plans, 'Plan identity, content, versions and stale state must survive the upgrade');
+});
+
+test('incremental v3 expands an existing v2 peer roster while preserving data, privileges and training guards', { skip: !PGlite && 'Install temporary @electric-sql/pglite and set HYROX_PGLITE_ROOT; production is never used.' }, async t => {
+  const db = new PGlite({ extensions: { pgcrypto } });
+  t.after(() => db.close());
+  await bootstrapApp(db);
+  for (const name of ['coachA', 'coachB', 'athleteA', 'athleteB', 'ungrouped', 'foreign']) {
+    const id = users[name];
+    await db.query('insert into auth.users(id) values($1)', [id]);
+    await db.query('insert into public.profiles(id,name,role) values($1,$2,$3)', [id, `Local v3 ${name}`, name.startsWith('coach') ? 'coach' : 'aluno']);
+  }
+  for (const name of ['coachA', 'coachB', 'athleteA', 'athleteB', 'ungrouped', 'foreign']) {
+    const coach = name === 'coachB' || name === 'foreign' ? users.coachB : users.coachA;
+    await db.query('insert into public.athlete_data(id,coach_id,name,payload,version) values($1,$2,$3,$4::jsonb,1)', [users[name], coach, `Local v3 ${name}`, JSON.stringify(profilePayload([race(`v3-${name}`, '2026-01-01')]))]);
+  }
+  await db.query('insert into public.coach_groups(id,coach_id,name,members) values($1,$2,$3,$4::uuid[])', [groupId, users.coachA, 'Local v2 group', [users.athleteA, users.athleteB, users.foreign]]);
+  const sql = await readFile(new URL('../supabase/schema/hyrox_teams.sql', import.meta.url), 'utf8');
+  const marker = sql.indexOf('-- BEGIN HYROX ROSTER V3 UPGRADE');
+  assert.ok(marker > sql.indexOf('-- BEGIN HYROX ROSTER V2 UPGRADE'), 'The v3 migration boundary must follow the complete v2 upgrade');
+  await db.exec(sql.slice(0, marker));
+  async function identity(id) {
+    await db.exec('reset role');
+    await db.query("select set_config('request.jwt.claims',$1,false)", [JSON.stringify({ sub: id, role: 'authenticated', is_anonymous: false })]);
+    await db.exec('set role authenticated');
+  }
+  async function action(id, input) {
+    await identity(id);
+    return (await db.query('select public.hyrox_team_action($1::jsonb) as result', [JSON.stringify(input)])).rows[0].result;
+  }
+  async function admin(sql, params = []) { await db.exec('reset role'); return db.query(sql, params); }
+  const policies = async () => (await db.query("select tablename,policyname,cmd,roles::text,qual,with_check from pg_policies where schemaname='public' order by tablename,policyname")).rows;
+  const privileges = async () => ({
+    tables: (await db.query("select n.nspname,c.relname,c.relrowsecurity,r.rolname,has_table_privilege(r.oid,c.oid,'SELECT') as can_select,has_table_privilege(r.oid,c.oid,'INSERT') as can_insert,has_table_privilege(r.oid,c.oid,'UPDATE') as can_update,has_table_privilege(r.oid,c.oid,'DELETE') as can_delete from pg_class c join pg_namespace n on n.oid=c.relnamespace cross join pg_roles r where n.nspname in ('public','hyrox_private') and c.relkind='r' and r.rolname in ('anon','authenticated','service_role') order by n.nspname,c.relname,r.rolname")).rows,
+    functions: (await db.query("select n.nspname,p.proname,pg_get_function_identity_arguments(p.oid) as arguments,p.prosecdef,p.proconfig,r.rolname,has_function_privilege(r.oid,p.oid,'EXECUTE') as can_execute from pg_proc p join pg_namespace n on n.oid=p.pronamespace cross join pg_roles r where n.nspname in ('public','hyrox_private') and p.proname<>'guard_coach_assignment' and r.rolname in ('anon','authenticated','service_role') order by n.nspname,p.proname,arguments,r.rolname")).rows
+  });
+  const trainingGuard = async () => (await db.query("select pg_get_triggerdef(t.oid) as trigger_definition,pg_get_functiondef(p.oid) as function_definition from pg_trigger t join pg_proc p on p.oid=t.tgfoid where t.tgrelid='public.athlete_data'::regclass and t.tgname='protect_training'")).rows;
+  const storedData = async () => (await db.query(`select jsonb_build_object(
+    'teams',(select jsonb_agg(to_jsonb(t) order by id) from hyrox_private.teams t),
+    'members',(select jsonb_agg(to_jsonb(m) order by team_id,user_id) from hyrox_private.members m),
+    'plans',(select jsonb_agg(to_jsonb(p) order by id) from hyrox_private.plans p),
+    'invites',(select jsonb_agg(to_jsonb(i) order by id) from hyrox_private.invites i),
+    'preferences',(select jsonb_agg(to_jsonb(p) order by team_id,user_id) from hyrox_private.profile_sync_preferences p),
+    'athletes',(select jsonb_agg(to_jsonb(a) order by id) from public.athlete_data a)
+  ) as state`)).rows[0].state;
+
+  let team = (await action(users.athleteA, { action: 'create', name: 'Local existing v2 roster', format: 'relay', displayName: 'Local v3 athleteA' })).team;
+  team = (await action(users.athleteA, { action: 'addMember', teamId: team.id, userId: users.athleteB })).team;
+  team = (await action(users.athleteA, { action: 'syncProfile', teamId: team.id, enabled: true, consent: true })).team;
+  team = (await action(users.athleteB, { action: 'unshare', teamId: team.id })).team;
+  await action(users.athleteA, { action: 'invite', teamId: team.id });
+  team = (await action(users.athleteA, { action: 'plan', teamId: team.id, title: 'Local existing v2 strategy', dataVersion: team.dataVersion, strategy: { status: 'draft', stations: [] } })).team;
+  const before = structuredClone(team);
+  const oldRoster = await action(users.athleteA, { action: 'roster', teamId: team.id });
+  assert.equal(oldRoster.scope, 'coach_group');
+  assert.deepEqual(oldRoster.candidates.map(c => c.userId), [users.athleteB]);
+  await admin('select 1');
+  const previousData = await storedData();
+  const previousPrivileges = await privileges();
+  const previousPolicies = await policies();
+  const previousTrainingGuard = await trainingGuard();
+  assert.equal(previousTrainingGuard.length, 1);
+
+  await db.exec(sql.slice(marker));
+  assert.deepEqual(await storedData(), previousData, 'A scope-only upgrade must not rewrite teams, snapshots, plans, invitations, opt-outs or profile bindings');
+  assert.deepEqual(await privileges(), previousPrivileges, 'Existing routine and table privileges must not expand');
+  assert.deepEqual(await policies(), previousPolicies, 'Existing app RLS policies remain unchanged');
+  assert.deepEqual(await trainingGuard(), previousTrainingGuard, 'The existing training guard must remain exactly intact');
+  const guard = (await db.query("select p.prosecdef,p.proconfig,has_function_privilege('anon',p.oid,'EXECUTE') as anon_access,has_function_privilege('authenticated',p.oid,'EXECUTE') as client_access from pg_proc p join pg_namespace n on n.oid=p.pronamespace where n.nspname='hyrox_private' and p.proname='guard_coach_assignment'")).rows[0];
+  assert.equal(guard.prosecdef, false);
+  assert.equal(guard.anon_access, false);
+  assert.equal(guard.client_access, false);
+  assert.ok(guard.proconfig.some(setting => /^search_path="?"?$/.test(setting)), 'The new trigger needs an empty, explicit search_path');
+  assert.deepEqual((await db.query("select tgname from pg_trigger where tgrelid='public.athlete_data'::regclass and not tgisinternal order by tgname")).rows.map(r => r.tgname), ['hyrox_protect_coach_assignment', 'protect_training']);
+
+  const after = (await action(users.athleteA, { action: 'detail', teamId: team.id })).team;
+  assert.deepEqual(after, before, 'Reading the upgraded team must retain data versions, summaries, opt-outs and plan freshness');
+  const roster = await action(users.athleteA, { action: 'roster', teamId: team.id });
+  assert.equal(roster.scope, 'coach_roster_peers');
+  assert.deepEqual(roster.candidates.map(c => c.userId).sort(), [users.coachA, users.athleteB, users.ungrouped].sort());
+  assert.ok(roster.candidates.every(c => c.canSyncProfile === false));
+  assert.equal(roster.candidates.find(c => c.userId === users.athleteB).alreadyMember, true);
+  noPrivatePayload(roster);
+  team = (await action(users.athleteA, { action: 'addMember', teamId: team.id, userId: users.ungrouped })).team;
+  assert.equal(getMember(team, users.ungrouped).sync.mode, 'pending');
+  assert.equal(getMember(team, users.ungrouped).performance, null);
+  await failCode(action(users.athleteA, { action: 'addMember', teamId: team.id, userId: users.foreign }), 'PT403');
+
+  await identity(users.ungrouped);
+  await failCode(db.query('update public.athlete_data set coach_id=$2,version=version+1 where id=$1', [users.ungrouped, users.coachB]), '42501');
+  // A JWT string claiming a server role cannot substitute for that database role.
+  await db.query("select set_config('request.jwt.claims',$1,false)", [JSON.stringify({ sub: users.ungrouped, role: 'service_role', user_metadata: { role: 'coach' } })]);
+  await failCode(db.query('update public.athlete_data set coach_id=$2,version=version+1 where id=$1', [users.ungrouped, users.coachB]), '42501');
+  assert.equal((await db.query('select current_user as db_role,auth.role() as jwt_role')).rows[0].db_role, 'authenticated');
+
+  // The existing admin and BYPASSRLS service paths are retained, even if a
+  // connection still carries an athlete sub from a previous local request.
+  await admin('update public.athlete_data set coach_id=$2,version=version+1 where id=$1', [users.ungrouped, users.coachB]);
+  assert.equal((await db.query('select coach_id from public.athlete_data where id=$1', [users.ungrouped])).rows[0].coach_id, users.coachB);
+  await db.exec('set role service_role');
+  const service = (await db.query('select current_user as db_role,rolsuper,rolbypassrls from pg_roles where rolname=current_user')).rows[0];
+  assert.deepEqual(service, { db_role: 'service_role', rolsuper: false, rolbypassrls: true });
+  await db.query('update public.athlete_data set coach_id=$2,version=version+1 where id=$1', [users.ungrouped, users.coachA]);
+  await identity(users.ungrouped);
+  const saved = (await db.query("update public.athlete_data set payload=jsonb_set(payload,'{done}','{\"upgrade\":true}'::jsonb,true),version=version+1 where id=$1 returning coach_id,payload->'done' as done", [users.ungrouped])).rows[0];
+  assert.equal(saved.coach_id, users.coachA);
+  assert.deepEqual(saved.done, { upgrade: true });
+  await assert.rejects(db.query('update public.athlete_data set version=version where id=$1', [users.ungrouped]), /Invalid version/);
 });
