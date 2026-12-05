@@ -18,18 +18,23 @@ function renderScenario(category, history = []) {
   const eventFormats = [], estimates = [], state = [];
   const db = { alunos: [{ nome: 'Ana' }], hyrox: { _history: history, _plan: { category, shares: { ski: 65 }, partner: 'Bia' } } };
   const ctx = vm.createContext({
-    React: { createElement: (tag, props, ...children) => ({ tag, props: props || {}, children: children.flat(Infinity) }) },
+    React: { createElement: (tag, props, ...children) => ({ tag, props: props || {}, children: children.flat(Infinity) }), useMemo:fn=>fn() },
     useState(initial) {
       const index = hookIndex++;
       if (!(index in state)) state[index] = initial;
       return [state[index], next => { state[index] = typeof next === 'function' ? next(state[index]) : next; }];
     },
     useActs: () => [], IS_PREVIEW: true,
+    lsGet:()=>null, localDay: date=>date.toISOString().slice(0,10),
+    estPreRaceInputs:(db,activities)=>({db,activities}),fitnessReport:()=>({ok:false}),
     RaceEstimate: function RaceEstimate() {},
     estKind: label => /^Individual /.test(label) ? 'solo' : 'team',
     ESTACOES: [{ id: 'ski', nome: 'SkiErg' }], DUO_AMOUNT: { ski: [1000, 'm'] },
     estimateRace: (races, acts, data, selected) => { estimates.push(selected); assert.ok(races.every(row => /^Individual /.test(row.category))); return { ok: false, reason: 'Sem referência.' }; }
   });
+  const helpersFrom=html.indexOf('function useRaceForecastInputs('), helpersTo=html.indexOf('function RaceEstimate(', helpersFrom);
+  assert.ok(helpersFrom>=0 && helpersTo>helpersFrom);
+  vm.runInContext(html.slice(helpersFrom,helpersTo),ctx);
   vm.runInContext(html.slice(from, to), ctx);
   const mount = () => {
     hookIndex = 0;

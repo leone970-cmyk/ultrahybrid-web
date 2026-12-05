@@ -34,11 +34,15 @@ function render(name, { viewer, profile, preview = false }) {
     // Cache behavior is covered by hyrox-recovery-estimate.test.cjs; this harness isolates activity ownership.
     // Chronology is exercised separately; this identity stub preserves reference assertions.
     estPreRaceInputs: (db, activities) => ({ db, activities }),
+    localDay: date => date.toISOString().slice(0,10),
     estEstimateKey: db => JSON.stringify(db.hyrox?._history || []),
     estKind: category => /Duplas|Revezamento/.test(category) ? 'team' : 'solo',
     Date,
   };
   vm.createContext(context);
+  const helpersFrom=html.indexOf('function useRaceForecastInputs('), helpersTo=html.indexOf('function RaceEstimate(', helpersFrom);
+  assert.ok(helpersFrom>=0 && helpersTo>helpersFrom);
+  vm.runInContext(html.slice(helpersFrom,helpersTo),context);
   vm.runInContext(componentSource(name), context);
   context[name]({ db: athleteDb, update: () => {} });
   return calls;

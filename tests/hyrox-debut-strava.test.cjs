@@ -213,7 +213,13 @@ test('Meu Hyrox shows one race forecast alongside running fitness for own and co
       assert.match(texts(screen).join(' '),/Como eu calculo/);
     }
     const toolsView=hyroxScreen(c,db,true);
-    assert.equal(elements(toolsView).filter(n=>n.props.className==='fitness-hyrox').length, !history && !coach ? 1:0);
+    const toolsNodes=elements(toolsView);
+    const headings=toolsNodes.filter(n=>n.type==='h3').map(n=>texts(n).join(''));
+    assert.ok(!headings.includes('Quanto você faria hoje?'));
+    assert.ok(headings.includes(coach?'Pelo app do aluno':'Projeções pelos treinos'));
+    const trainingScenarios=toolsNodes.filter(n=>n.props.className==='fitness-hyrox');
+    assert.equal(trainingScenarios.length, !history && !coach ? 1:0);
+    if (trainingScenarios.length) assert.match(texts(trainingScenarios[0]).join(' '), /Cenário HYROX pelos treinos/);
   }
 });
 
@@ -274,4 +280,98 @@ test('corrida atual ou resumo previamente preservado têm prioridade; arquivo lo
   const previous=card(c,db);assert.match(previous.text,/Simulação com o último resumo disponível/);assert.doesNotMatch(previous.text,/Simular com a corrida do Strava/);
   c.actsMerge([run(2,{id:'strava-1003'})]);const fresh=card(c,db);
   assert.ok(fresh.props.training);assert.match(fresh.text,/1 corrida do Strava/);assert.doesNotMatch(fresh.text,/Simular com a corrida do Strava/);
+});
+
+
+// Use the production components and estimator on identical stored results and mapped Strava activities.
+function renderIndividualRoutes({coach = false, withTraining = true} = {}) {
+  const c = app('server');
+  const load = (begin,end) => {
+    const start = html.indexOf(begin), stop = html.indexOf(end,start+begin.length);
+    assert.ok(start >= 0 && stop > start,begin);
+    vm.runInContext(html.slice(start,stop),c);
+  };
+  load('function parseGoal(', 'function HyroxTab(');
+  load('function legPlace(', 'function resultTotals(');
+  load('const CP_STATION_LABEL=', 'function hyroxLegOrder(');
+  load('function shortDay(', 'function kitWhen(');
+  load('function prettyDay(', 'function challengeCountdown(');
+  const date = days => new Date(now-days*86400000).toISOString();
+  const splitRows = pace => Object.fromEntries([
+    ...course.map((id,i)=>[id,{tempo:205+i*9,place:13+i}]),
+    ...Array.from({length:8},(_,i)=>['run_'+(i+1),{tempo:pace+i*2,place:20+i}]),
+    ['roxzone',{tempo:260,place:20}]
+  ]);
+  const result = (id,category,days,pace) => {
+    const splits=splitRows(pace);
+    return {id, name:'Evento fictício',category,date:date(days).slice(0,10),splits,
+      field:128,penaltySeconds:0,total:Object.values(splits).reduce((sum,x)=>sum+x.tempo,0)};
+  };
+  const db=profile();
+  db.hyrox._history=[result('solo','Individual Open',42,360),result('dupla','Duplas Open',28,210),
+    {...result('removida','Individual Open',12,220),excludeFromEstimate:true}];
+  db.hyrox._plan={category:'Individual Open',goal:''};
+  const normal = Array.from({length:12},(_,i)=>c.mapServerActivity({id:i+1,name:'Corrida de treino',sport:'Run',
+    distance:6500,duration:1660+i*9,date:date(4+i*5),hr:150+i%4}));
+  if (coach) c.LS_USER.id='coach';
+  if (withTraining) c.actsMerge(normal);
+  const all = root => !root || typeof root!=='object'?[]:Array.isArray(root)?root.flatMap(all):[root,...all(root.children)];
+  const find = (root,filter) => {
+    const n=all(root).find(filter);assert.ok(n,'missing visible field');return n;
+  };
+  const classIs = (n,cls)=>(n.props?.className||'').split(' ').includes(cls);
+  function page(component) {
+    const states=new Map(); let frame;
+    c.useState=initial=>{
+      const list=frame.values,i=frame.i++;
+      if (!(i in list)) list[i]=typeof initial==='function'?initial():initial;
+      return [list[i],next=>{list[i]=typeof next==='function'?next(list[i]):next;}];
+    };
+    function invoke(fn,props) {
+      if(!states.has(fn))states.set(fn,[]);
+      frame={values:states.get(fn),i:0};return fn(props);
+    }
+    const render=()=>{
+      const opts={db,athleteId:'athlete',coach,update:()=>{},onTeamPlan:()=>{}};
+      const root=invoke(component,opts);
+      function expand(node) {
+        if(Array.isArray(node))return node.map(expand);
+        if(!node || typeof node!=='object')return node;
+        if(node.type===c.RaceEstimate || node.type===c.HyroxDebutEstimate)return expand(invoke(node.type,node.props));
+        return {...node,children:node.children.map(expand)};
+      }
+      return expand(root);
+    };
+    const tree=render();return {tree,render};
+  }
+  const raceTime = tree => {
+    const big=find(tree,n=>classIs(n,'est-big'));
+    return texts(find(big,n=>n.type==='strong')).join('');
+  };
+  const paceTimes = tree => {
+    const header=find(tree,n=>classIs(n,'strat-head'));
+    const values=all(header).filter(n=>n.type==='strong').map(n=>texts(n).join(''));
+    return {forecast:values[0],plan:values[1]};
+  };
+  const racePage=page(c.RaceEstimate),race=raceTime(racePage.tree);
+  const pacePage=page(c.UltraRacePace);
+  return {race,pace:paceTimes(pacePage.tree),changeGoal(){
+    const chip=find(pacePage.tree,n=>n.type==='button'&&texts(n).join('')==='−1 min');
+    chip.props.onClick(); return paceTimes(pacePage.render());
+  }};
+}
+
+test('Pace and Meu Hyrox display the same individual race forecast with history and Strava, and a pace goal changes only the plan', () => {
+  const both=renderIndividualRoutes(),historyOnly=renderIndividualRoutes({withTraining:false});
+  assert.notEqual(both.race,historyOnly.race,'training must materially influence this fixture');
+  assert.equal(both.pace.forecast,both.race,'same athlete, category, records and cutoff');
+  const changed=both.changeGoal();
+  assert.equal(changed.forecast,both.race); assert.notEqual(changed.plan,both.pace.plan);
+});
+
+test('Pace and Meu Hyrox both ignore the coach’s local Strava activities when reading an athlete with race history', () => {
+  const viewed=renderIndividualRoutes({coach:true}),noWatch=renderIndividualRoutes({coach:true,withTraining:false});
+  assert.equal(viewed.pace.forecast,noWatch.pace.forecast);
+  assert.equal(viewed.race,noWatch.race);
+  assert.equal(viewed.race,viewed.pace.forecast);
 });
