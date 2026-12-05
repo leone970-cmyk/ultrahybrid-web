@@ -122,11 +122,15 @@ test('Pace mounts the actual shared card with Strava runs, or the category refer
       fitnessReport:(acts)=>({ok:!!acts.length,runs:acts.length,stravaRuns:acts.length}),
       hxRunLearn:()=>({n:0}),hyroxFromTraining:()=>model,estimateRace:()=>({ok:false}),estimateBacktest:()=>null,
       estFitnessFresh:()=>false, planTrainings:()=>[],raceClock:t=>String(Math.round(t)),
-      hyroxLegOrder:()=>stationIds.map(id=>({id,label:id})), EST:{modelVersion:'test'}
+      hyroxLegOrder:()=>stationIds.map(id=>({id,label:id})), EST:{modelVersion:'test'},
+      ESTACOES:stationIds.map(id=>({id})), HX_RUNS:Array.from({length:8},(_,index)=>'run_'+(index+1))
     });
     // The debut card also checks eligible archived runs when no current forecast is available.
     vm.runInContext(html.slice(html.indexOf('function fitnessRuns('),html.indexOf('function fitnessCity(')),ctx);
     vm.runInContext(html.slice(html.indexOf('function estActivityFinished('),html.indexOf('function estPreRaceInputs(')),ctx);
+    // The shared card captures its audit snapshot; load the same pure helpers as the application.
+    vm.runInContext(html.slice(html.indexOf('function hxStations('),html.indexOf('function estKind(')),ctx);
+    vm.runInContext(html.slice(html.indexOf('function estCacheHash('),html.indexOf('function estCalibrationKey(')),ctx);
     vm.runInContext(html.slice(html.indexOf('function hyroxDebutReference('),html.indexOf('async function bpAdmin(')),ctx);
     const route = ctx.RaceEstimate(props);
     assert.equal(route.tag,ctx.HyroxDebutEstimate);
