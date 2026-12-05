@@ -75,7 +75,14 @@ function HyroxTeamPlanEditor({ initial, team, onSave, onCancel, busy }) {
     error && h("p", { role: "alert", className: "hx-feedback error" }, error),
     h("div", { className: "hx-team-actions" }, h("button", { className: "race-button", disabled: busy, type: "submit" }, busy ? "Salvando…" : "Salvar estratégia para a equipe"), h("button", { className: "race-button secondary", type: "button", disabled: busy, onClick: onCancel }, "Cancelar")));
 }
-function HyroxTeams({ db, contextKey = "" }) {
+function hxPlannerTestPace(km, seconds, division) {
+  if (![3, 5, 10].includes(km) || !Number.isFinite(seconds) || seconds <= 0) return null;
+  const tenKm = riegel(seconds, km * 1000, 10000, 1.06);
+  const estimate = hyroxFromTraining({ok:true, conf:"baixa", pred:{"10k":{t:tenKm}}}, {alunos:[]}, division==="Pro" ? "Individual Pro" : "Individual Open");
+  return estimate && Number.isFinite(estimate.R) && estimate.R > 0 ? estimate.R / 8 : null;
+}
+
+function HyroxTeams({ db, contextKey = "", planningRoster = [] }) {
   const h = React.createElement, own = !IS_PREVIEW && !!CURRENT_ROW.id && CURRENT_ROW.id === LS_USER.id;
   const history = [...(db.hyrox?._history || [])].sort((a, b) => String(b.date).localeCompare(String(a.date)));
   const [opened, setOpened] = useState(false), [teams, setTeams] = useState([]), [team, setTeam] = useState(null), [userId, setUserId] = useState("");
@@ -85,6 +92,21 @@ function HyroxTeams({ db, contextKey = "" }) {
   const [roster, setRoster] = useState(null), [selectedMember, setSelectedMember] = useState("");
   const [manual, setManual] = useState({ category: "Individual Open", pace: "", stations: {} }), [sharedContext, setSharedContext] = useState(""), [consent, setConsent] = useState(false);
   const [comparable, setComparable] = useState(false), [suggestions, setSuggestions] = useState(null), [editor, setEditor] = useState(null), [confirmation, setConfirmation] = useState(null);
+  const plannerElement = useRef(null), [plannerRequest,setPlannerRequest] = useState(null);
+  useEffect(() => {
+    if (typeof window === "undefined" || typeof window.addEventListener !== "function") return;
+    function openPlanner(event) {
+      const format = event.detail && event.detail.format;
+      const el = plannerElement.current;
+      if (!el || !["doubles","relay"].includes(format)) return;
+      el.open = true; setOpened(true); setPlannerRequest({format});
+      const heading = el.querySelector("summary"); if (heading) heading.focus({preventScroll:true});
+      el.scrollIntoView({block:"start"});
+    }
+    window.addEventListener("uh:open-hyrox-planner", openPlanner);
+    if (typeof window.Event === "function" && typeof window.dispatchEvent === "function") window.dispatchEvent(new window.Event("uh:hyrox-planner-ready"));
+    return () => window.removeEventListener("uh:open-hyrox-planner", openPlanner);
+  }, []);
   const mounted = useRef(true), pending = useRef(false), serial = useRef(0), owner = useRef(contextKey), consentAccepted = useRef(null);
   owner.current = contextKey;
   const announce = (text, type = "info") => { setMessage(text); setTone(type); };
@@ -180,8 +202,13 @@ function HyroxTeams({ db, contextKey = "" }) {
     if (response && next.action === "leave") { setTeam(null); setTeams(old => old.filter(item => item.id !== next.teamId)); resetTeamTools(); }
     if (response && next.action === "removeMember") setInvitation(null);
   };
-  return h("details", { className: "feature-card hx-teams", onToggle: event => { if (event.target === event.currentTarget) setOpened(event.currentTarget.open); } },
+  return h("details", { ref:plannerElement, className: "feature-card hx-teams", onToggle: event => { if (event.target === event.currentTarget) setOpened(event.currentTarget.open); } },
     h("summary", null, "Duplas e quartetos"),
+    opened && typeof window !== "undefined" && window.HyroxTeamPlanner && h(window.HyroxTeamPlanner, { key:contextKey, roster:planningRoster, team, own,
+      convertTest:hxPlannerTestPace,openRequest:plannerRequest,onReview:plan=>{
+        if(!team) return; choosePlan(plan);
+        requestAnimationFrame(()=>{ const editor=plannerElement.current?.querySelector(".hx-team-editor"); if(editor){editor.scrollIntoView({block:"start"});editor.querySelector("input")?.focus({preventScroll:true});} });
+      } }),
     !own ? h("p", { className: "tool-note" }, "Entre na sua conta e abra seu próprio perfil para criar uma equipe ou aceitar um convite.") : h(React.Fragment, null,
       h("p", { className: "tool-note" }, "Juntem os dados de cada pessoa, comparem as etapas e montem alternativas de estratégia que aparecem para todos da equipe."),
       h("div", { className: "hx-team-actions" }, h("button", { className: "race-button secondary", type: "button", disabled: !!busy, onClick: refresh }, busy === "list" || busy === "detail" || busy === "roster" ? "Atualizando…" : "Atualizar"), team && h("button", { className: "text-toggle", type: "button", disabled: !!busy, onClick: () => { setTeam(null); resetTeamTools(); announce(""); } }, "Ver minhas equipes")),
