@@ -57,3 +57,26 @@ test('um PR exato do ergômetro entra com procedência mesmo sem ritmo conhecido
   [entry]=run.hyroxLocalPlanningRoster([],record,'a',false,null,now);
   assert.equal(entry.references.length,0);
 });
+
+test('authorized personal roster retains both training and individual race paces and identifies which is current',()=>{
+  const previous=run.debutRecentDay;
+  try {
+    run.debutRecentDay=()=>false;
+    const race={date:'2026-04-25',category:'Individual Pro',splits:Object.fromEntries(
+      [...Array.from({length:8},(_,i)=>['run_'+(i+1),{tempo:286}]),['ski',{tempo:232}],['row',{tempo:248}]])};
+    const record={...a,payload:{hyrox:{_history:[race]}}};
+    const currentTraining={R:8*469,stations:[],source:'Previsão de 10 km sincronizada na ficha · 2026-12-05'};
+    const entry=run.hyroxPlanningMember(record,currentTraining,now);
+    assert.equal(entry.performance.runPaceSec,469);
+    assert.deepEqual(Array.from(entry.runOptions,o=>[o.id,o.pace,o.meta.date]),[
+      ['training',469,'2026-12-05'],['race',286,'2026-04-25']]);
+    assert.ok(entry.runOptions[1].runSeconds.every(n=>n===286));
+    assert.equal(entry.runOptions[0].runSeconds,undefined);
+    run.debutRecentDay=()=>true;
+    assert.equal(run.hyroxPlanningMember(record,currentTraining,now).runOptions[0].id,'race');
+    race.excludeFromEstimate=true;
+    assert.equal(run.hyroxPlanningMember(record,currentTraining,now).runOptions.length,0);
+    const outsiders=run.hyroxLocalPlanningRoster([trainer,record],record,'other-account',false,currentTraining,now);
+    assert.equal(outsiders.length,0);
+  } finally {run.debutRecentDay=previous;}
+});

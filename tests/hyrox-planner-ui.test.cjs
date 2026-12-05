@@ -136,3 +136,31 @@ test("private mode uses only opened-team members and scoped candidate names, alo
   assert.doesNotMatch(stale.content(),/Colega cadastrado/);
   assert.match(stale.content(),/Colega compartilhado/);
 });
+
+test('a private relay switches between dated training and race paces without changing the profile or shared team',()=>{
+  const training={id:'training',pace:469,meta:{kind:'personal-estimate',date:'2026-12-05',label:'Resumo de 10 km'}};
+  const race={id:'race',pace:286,meta:{kind:'race',date:'2026-04-25',label:'8 corridas da prova individual',category:'Individual Pro'},
+    runSeconds:Array(8).fill(286)};
+  const roster=[{userId:'self',isCurrent:true,displayName:'Atleta A',runOptions:[training,race],
+    performance:{basis:'estimate',runPaceSec:469,sources:{run:training.meta},stationSeconds:{},source:{}}}];
+  const unchanged=JSON.stringify(roster);
+  const screen=mount('HyroxTeamPlanner',{roster,own:true,onReview:()=>assert.fail('private scenario shared')});
+  screen.field('Formato da prova','relay');
+  screen.field('Divisão da prova','mixed');
+  for(let i=0;i<3;i++) screen.field('Ritmo de corrida no HYROX (m:ss/km)','4:10',i);
+  const select = () => screen.nodes().find(n=>n.type==='select' && n.children.flat(Infinity).some(o=>o?.props?.value==='race'));
+  assert.equal(select().props.value,'training');
+  assert.match(screen.content(),/05\/12\/2026 · 7:49\/km \(padrão\)/);
+  assert.match(screen.content(),/25\/04\/2026 · 4:46\/km/);
+  const total=()=>screen.content().match(/ · total ([\d:]+)/)[1];
+  const slow=total();
+  screen.field('Base de corrida','race');
+  assert.equal(select().props.value,'race');
+  const fast=total();
+  const secs=t=>t.split(':').reduce((n,v)=>60*n+Number(v),0);
+  assert.ok(secs(fast)<secs(slow),slow+' → '+fast);
+  assert.match(screen.content(),/Atleta A: prova individual/);
+  screen.field('Base de corrida','training');
+  assert.equal(total(),slow);
+  assert.equal(JSON.stringify(roster),unchanged);
+});

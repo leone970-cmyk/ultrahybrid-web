@@ -22,6 +22,7 @@ function render(name, { viewer, profile, preview = false }) {
     IS_PREVIEW: preview,
     LS_USER: { id: viewer },
     CURRENT_ROW: { id: profile },
+    RaceEstimate: function RaceEstimate() {},
     useActs: () => ownActivities,
     useState: value => [typeof value === 'function' ? value() : value, () => {}],
     useEffect: () => {},

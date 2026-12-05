@@ -82,6 +82,47 @@ function hxPlannerTestPace(km, seconds, division) {
   return estimate && Number.isFinite(estimate.R) && estimate.R > 0 ? estimate.R / 8 : null;
 }
 
+async function hxPlanningContacts(teams, viewerId, request, isCurrent) {
+  const listed = new Map((teams || []).filter(t => t?.id).map(t => [t.id, t]));
+  const jobs = [...listed.values()].map(t => ({action:"detail", id:t.id}));
+  // The roster endpoint grants owners the same protected club directory for each of their teams.
+  const owned = [...listed.values()].find(t => t.ownerId === viewerId);
+  if (owned) jobs.push({action:"roster", id:owned.id});
+  const contacts = new Map();
+  let incomplete = false;
+  const responses = await Promise.allSettled(jobs.map(j => request(j.action, {teamId:j.id})));
+  if (!isCurrent()) return {people:[], incomplete:false};
+  for (const [i, result] of responses.entries()) {
+    const {id,action} = jobs[i], data = result.value;
+    if (result.status !== "fulfilled" || data?.userId !== viewerId) { incomplete = true; continue; }
+    const isTeam = action === "detail";
+    if (isTeam ? data.team?.id !== id || !Array.isArray(data.team.members) || !data.team.members.some(m => m.userId===viewerId)
+      : data.teamId !== id || !Array.isArray(data.candidates)) { incomplete = true; continue; }
+    for (const member of isTeam ? data.team.members : data.candidates) {
+      if (!member?.userId || !member.displayName || member.userId === viewerId) continue;
+      // Candidates are names only. Members may explicitly share a sports summary inside a team.
+      const perf = isTeam && member.performance, existing = contacts.get(member.userId);
+      const p = perf && (perf.basis === "individual" || perf.basis === "manual") ? {
+        basis:perf.basis,runPaceSec:perf.runPaceSec,stationSeconds:Object.fromEntries(HX_TEAM_STATIONS.map(([key])=>[key,perf.stationSeconds?.[key]])),
+        source:{kind:perf.source?.kind,category:perf.source?.category,date:perf.source?.date}
+      } : null;
+      if (existing && (existing.performance || !p)) continue;
+      contacts.set(member.userId,{userId:member.userId,displayName:member.displayName,performance:p,
+        sourceLabel:p ? "Resumo esportivo compartilhado em uma das suas equipes." : isTeam ? "Participante de uma das suas equipes." : "Cadastro disponível no seu clube. Informe uma marca para este cenário."});
+    }
+  }
+  return {people:[...contacts.values()], incomplete};
+}
+function hxPlanningContactsWithLocal(local, contacts) {
+  const people = new Map(local.map(p=>[p.userId,p]));
+  for (const member of contacts) {
+    const existing = people.get(member.userId);
+    if (!existing) people.set(member.userId,member);
+    else if (!existing.performance && member.performance) people.set(member.userId,{...existing,performance:member.performance,sourceLabel:member.sourceLabel});
+  }
+  return [...people.values()];
+}
+
 function HyroxTeams({ db, contextKey = "", planningRoster = [] }) {
   const h = React.createElement, own = !IS_PREVIEW && !!CURRENT_ROW.id && CURRENT_ROW.id === LS_USER.id;
   const history = [...(db.hyrox?._history || [])].sort((a, b) => String(b.date).localeCompare(String(a.date)));
@@ -92,6 +133,7 @@ function HyroxTeams({ db, contextKey = "", planningRoster = [] }) {
   const [roster, setRoster] = useState(null), [selectedMember, setSelectedMember] = useState("");
   const [manual, setManual] = useState({ category: "Individual Open", pace: "", stations: {} }), [sharedContext, setSharedContext] = useState(""), [consent, setConsent] = useState(false);
   const [comparable, setComparable] = useState(false), [suggestions, setSuggestions] = useState(null), [editor, setEditor] = useState(null), [confirmation, setConfirmation] = useState(null);
+  const [directory,setDirectory] = useState(null);
   const plannerElement = useRef(null), [plannerRequest,setPlannerRequest] = useState(null);
   useEffect(() => {
     if (typeof window === "undefined" || typeof window.addEventListener !== "function") return;
@@ -124,7 +166,7 @@ function HyroxTeams({ db, contextKey = "", planningRoster = [] }) {
       if (action === "roster" && response.teamId === input.teamId && Array.isArray(response.candidates)) setRoster(response);
       if (response.team) {
         setTeam(response.team);
-        setTeams(old => [{ id: response.team.id, name: response.team.name, format: response.team.format, memberCount: response.team.members.length, capacity: response.team.capacity }, ...old.filter(item => item.id !== response.team.id)]);
+        setTeams(old => [{ id: response.team.id, name: response.team.name, format: response.team.format, ownerId:response.team.ownerId, memberCount: response.team.members.length, capacity: response.team.capacity }, ...old.filter(item => item.id !== response.team.id)]);
         setSuggestions(null); setComparable(false); setConsent(false);
       }
       announce(success, success ? "success" : "info"); return response;
@@ -136,6 +178,7 @@ function HyroxTeams({ db, contextKey = "", planningRoster = [] }) {
   useEffect(() => { mounted.current = true; return () => { mounted.current = false; serial.current++; }; }, []);
   useEffect(() => {
     serial.current++; pending.current = false; setBusy(""); setTeam(null); setTeams([]); setUserId(""); resetTeamTools();
+    setDirectory(null);
     if (opened && own) run("list");
   }, [contextKey, opened, own]);
   useEffect(() => {
@@ -144,6 +187,17 @@ function HyroxTeams({ db, contextKey = "", planningRoster = [] }) {
     setSource(history.find(row => /^Individual /.test(row.category))?.id || "manual");
     setConsent(false); consentAccepted.current = null;
   }, [contextKey, LS_USER.id]);
+  useEffect(() => {
+    if (!opened || !own || !teams.length || typeof window === "undefined" || !window.HyroxTeamPlanner) {setDirectory(null); return;}
+    const session = ctxNow(), context = contextKey, viewer = LS_USER.id;
+    let active = true;
+    const current = () => active && mounted.current && ctxOk(session) && owner.current === context;
+    hxPlanningContacts(teams,viewer,hyroxTeamRequest,current).then(result => {
+      if (current()) setDirectory({...result,context,teams});
+    });
+    return () => {active = false;};
+  }, [contextKey, opened, own, teams]);
+  const currentDirectory = own && directory?.context === contextKey && directory.teams === teams ? directory : null;
   const selected = source !== "manual" ? history.find(item => item.id === source) : null;
   const shareFingerprint = JSON.stringify({ contextKey, teamId: team?.id, source, performance: source === "manual" ? manual : selected ? hyroxTeamSnapshot(selected) : null, sharedContext });
   useEffect(() => { setConsent(false); consentAccepted.current = null; }, [shareFingerprint]);
@@ -157,6 +211,16 @@ function HyroxTeams({ db, contextKey = "", planningRoster = [] }) {
     return run("roster", { teamId: updatedTeam.id }, "Equipe e lista de atletas atualizadas.");
   };
   const choosePlan = plan => { setEditor({ ...plan, key: Date.now(), dataVersion: team.dataVersion, strategy: { ...JSON.parse(JSON.stringify(plan.strategy)), ...(plan.stale ? { status: "draft" } : {}) } }); announce(""); };
+  const showAlternatives = () => {
+    if (!own || !team) return;
+    if (typeof window !== "undefined" && window.HyroxSharedAlternatives) { setSuggestions({comparable}); announce(""); return; }
+    const strategy=hyroxTeamBlankStrategy(), members=team.members;
+    if (members.length === (team.format==="relay" ? 4 : 2)) {
+      strategy.stations.forEach((station,i) => { station.allocations=team.format==="relay" ?
+        [{userId:members[i%4].userId,share:100}] : members.map(member=>({userId:member.userId,share:50})); });
+    }
+    choosePlan({title:team.format==="relay" ? "Rodízio inicial" : "Divisão inicial 50/50",strategy});
+  };
   const share = async event => {
     event.preventDefault(); if (!consent || !team) return;
     try {
@@ -204,12 +268,13 @@ function HyroxTeams({ db, contextKey = "", planningRoster = [] }) {
   };
   return h("details", { ref:plannerElement, className: "feature-card hx-teams", onToggle: event => { if (event.target === event.currentTarget) setOpened(event.currentTarget.open); } },
     h("summary", null, "Duplas e quartetos"),
-    opened && typeof window !== "undefined" && window.HyroxTeamPlanner && h(window.HyroxTeamPlanner, { key:contextKey, roster:planningRoster, team:own?team:null, own,
+    opened && typeof window !== "undefined" && window.HyroxTeamPlanner && h(window.HyroxTeamPlanner, { key:contextKey, roster:currentDirectory ? hxPlanningContactsWithLocal(planningRoster,currentDirectory.people) : planningRoster, team:own?team:null, own,
       clubRoster:own && team && roster && roster.teamId===team.id ? {teamId:team.id,candidates:(roster.candidates || []).map(c=>({userId:c.userId,displayName:c.displayName}))} : null,
       convertTest:hxPlannerTestPace,openRequest:plannerRequest,onReview:plan=>{
         if(!team) return; choosePlan(plan);
         requestAnimationFrame(()=>{ const editor=plannerElement.current?.querySelector(".hx-team-editor"); if(editor){editor.scrollIntoView({block:"start"});editor.querySelector("input")?.focus({preventScroll:true});} });
       } }),
+    currentDirectory?.incomplete && h("p", {className:"tool-note", role:"status"}, "Alguns participantes das suas equipes não carregaram. Toque em Atualizar para tentar novamente."),
     !own ? h("p", { className: "tool-note" }, "Entre na sua conta e abra seu próprio perfil para criar uma equipe ou aceitar um convite.") : h(React.Fragment, null,
       h("p", { className: "tool-note" }, "Juntem os dados de cada pessoa, comparem as etapas e montem alternativas de estratégia que aparecem para todos da equipe."),
       h("div", { className: "hx-team-actions" }, h("button", { className: "race-button secondary", type: "button", disabled: !!busy, onClick: refresh }, busy === "list" || busy === "detail" || busy === "roster" ? "Atualizando…" : "Atualizar"), team && h("button", { className: "text-toggle", type: "button", disabled: !!busy, onClick: () => { setTeam(null); resetTeamTools(); announce(""); } }, "Ver minhas equipes")),
@@ -268,8 +333,9 @@ function HyroxTeams({ db, contextKey = "", planningRoster = [] }) {
         h("section", { className: "hx-team-strategies" }, h("h4", null, "Estratégias da equipe"),
           h("p", { className: "tool-note small" }, "Cada pessoa pode propor alternativas. Quando os participantes ou tempos mudam, as estratégias anteriores ficam marcadas para revisão."),
           h("label", { className: "hx-team-check" }, h("input", { type: "checkbox", checked: comparable, onChange: event => { setComparable(event.target.checked); setSuggestions(null); } }), "Conferi que categoria, cargas e distâncias das referências são compatíveis."),
-          h("div", { className: "hx-team-actions" }, h("button", { className: "race-button secondary", type: "button", disabled: !!busy || !comparable, onClick: () => { setSuggestions(hyroxTeamSuggestions({ ...team, comparabilityConfirmed: comparable })); announce(""); } }, "Montar alternativas"), h("button", { className: "race-button secondary", type: "button", disabled: !!busy, onClick: () => choosePlan({ title: "Minha estratégia", strategy: hyroxTeamBlankStrategy() }) }, "Criar estratégia manual")),
-          suggestions && h("div", null, suggestions.warnings?.map((warning, index) => h("p", { key: index, className: "tool-note small" }, warning)), suggestions.plans.map((plan, index) => h("article", { className: "hx-team-proposal", key: index }, h("h5", null, plan.title), h("p", { className: "tool-note" }, "Corridas + estações: ", h("strong", null, hxTeamClock(plan.subtotalSec)), " · sem Roxzone e trocas"), h("p", { className: "tool-note small" }, "Estimativa por proporção dos tempos informados. Não prevê o efeito da fadiga ou das trocas."), h("button", { className: "race-button secondary", type: "button", onClick: () => choosePlan(plan) }, "Conferir e ajustar alternativa")))),
+          h("div", { className: "hx-team-actions" }, h("button", { className: "race-button secondary", type: "button", disabled: !!busy, onClick: showAlternatives }, "Montar alternativas"), h("button", { className: "race-button secondary", type: "button", disabled: !!busy, onClick: () => choosePlan({ title: "Minha estratégia", strategy: hyroxTeamBlankStrategy() }) }, "Criar estratégia manual")),
+          suggestions && typeof window !== "undefined" && window.HyroxSharedAlternatives && h("div",{className:"uh-plan"},
+            h(window.HyroxSharedAlternatives,{key:team.id+":"+team.dataVersion,team,shared:true,initialComparable:suggestions.comparable,onReview:choosePlan})),
           editor && h(HyroxTeamPlanEditor, { key: editor.key, initial: editor, team, busy: !!busy, onCancel: () => setEditor(null), onSave: async value => { const result = await run("plan", { teamId: team.id, dataVersion: editor.dataVersion, ...(editor.id ? { id: editor.id, version: editor.version } : {}), ...value }, "Estratégia salva ✓. Todos da equipe já podem consultá-la."); if (result) setEditor(null); } }),
           !(team.plans || []).length && !editor && h("p", { className: "tool-note small" }, "Ainda não há estratégias salvas nesta equipe."),
           (team.plans || []).map(plan => h("details", { key: plan.id, className: "hx-team-plan" }, h("summary", null, plan.title + " · " + memberName(plan.authorId)),

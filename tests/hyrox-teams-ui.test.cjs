@@ -125,8 +125,46 @@ test('a collective source stays collective and cannot produce individual strateg
   app.check('Quero compartilhar'); await app.form('Compartilhar resumo').props.onSubmit(event()); app.render();
   assert.equal(app.calls.find(call => call.body.action === 'share').body.performance.basis, 'team');
   app.check('Conferi que categoria'); app.button('Montar alternativas').props.onClick(); app.render();
-  assert.match(app.content(app.render()), /Tempos coletivos/);
+  const draft=app.nodes().find(n=>n.type===app.scope.HyroxTeamPlanEditor);
+  assert.ok(draft);
+  assert.equal(draft.props.initial.strategy.runPaceSec,null);
+  assert.ok(draft.props.initial.strategy.stations.every(s=>s.targetSec==null && s.allocations.length===2));
   assert.equal(app.nodes().filter(node => node.props.className === 'hx-team-proposal').length, 0);
+});
+
+test('Montar alternativas renders an editable relay distribution for four shared names without performance, and saving requires review', async()=>{
+  const team=teamFixture(),names=['Leone','Camila','Gabriel','Ana'];
+  team.format='relay';team.capacity=4;team.members=names.map((displayName,i)=>({displayName,userId:ids[i] || '10000000-0000-4000-8000-000000000004',performance:null}));
+  const app=harness({team});
+  const planner=fs.readFileSync(path.join(__dirname,'..','hyrox-planner-ui.js'),'utf8');
+  const panel=harness({component:'HyroxSharedAlternatives'});
+  panel.scope.React.useState=panel.scope.useState;panel.scope.React.useMemo=fn=>fn();
+  panel.scope.HYROXTeamStrategy=require('../hyrox-team-strategy.js');
+  vm.runInContext(planner,panel.scope);
+  app.scope.window={HyroxSharedAlternatives:panel.scope.HyroxSharedAlternatives};
+  await app.openTeam();const before=app.calls.length;
+  assert.equal(app.button('Montar alternativas').props.disabled,false);
+  app.check('Conferi que categoria');app.button('Montar alternativas').props.onClick();app.render();
+  const element=app.nodes().find(node=>node.type===panel.scope.HyroxSharedAlternatives);
+  assert.ok(element);assert.equal(element.props.initialComparable,true);
+  assert.equal(element.props.team.id,team.id);Object.assign(panel.props,element.props);panel.render();
+  assert.match(panel.content(panel.render()),/tempo total em aberto/);
+  let rows=panel.nodes().find(n=>n.props.caption==='Responsáveis e tempos por bloco').props.rows;
+  assert.equal(rows.length,8);assert.deepEqual(Array.from(rows,r=>r[1]),names.concat(names));
+  assert.ok(rows.every(r=>r[2]==='—'&&r[4]==='—'));
+  const options=panel.nodes().filter(n=>n.type==='option').map(n=>panel.content(n));
+  for(const name of ['Rodízio','Por afinidade','Divisão manual'])assert.ok(options.includes(name));
+  for(const name of names)panel.change('Hipótese de ritmo de '+name,'05:00');
+  assert.doesNotMatch(panel.content(panel.render()),/tempo total em aberto/);
+  assert.equal(app.calls.length,before);
+  panel.button('Revisar plano da equipe').props.onClick();app.render();
+  const editor=app.nodes().find(n=>n.type===app.scope.HyroxTeamPlanEditor);
+  assert.ok(editor);assert.equal(editor.props.initial.strategy.status,'draft');
+  assert.match(editor.props.initial.strategy.notes,/Hipóteses de ritmo.*Camila 05:00/);
+  assert.equal(app.calls.length,before);
+  await editor.props.onSave({title:'Plano revisado',strategy:editor.props.initial.strategy});app.render();
+  assert.equal(app.calls.length,before+1);assert.equal(app.calls.at(-1).body.action,'plan');
+  assert.ok(team.members.every(m=>m.performance===null));
 });
 
 test('editor keeps the original CAS versions after refresh and does not auto-retry a conflict', async () => {
@@ -349,4 +387,23 @@ test('ordinary participants never request the owner-only roster', async () => {
   assert.equal(app.calls.some(call => call.body.action === 'roster'), false);
   assert.ok(!app.content(app.render()).includes('Adicionar da minha equipe no app'));
   assert.ok(app.button('Sincronizar meus tempos do app'));
+});
+
+
+test('o planejador privado recebe os nomes da equipe ao abrir e não exige clicar em Abrir equipe', async () => {
+  const shared = teamFixture();
+  const app = harness({team:shared, invoke:async call => {
+    if (call.body.action==='list') return {data:{userId:ids[0],teams:[{id:teamId,ownerId:ids[0],memberCount:2,capacity:2}]}};
+    if (call.body.action==='roster') return {data:{userId:ids[0],teamId,candidates:[{userId:ids[2],displayName:'Colega do clube'}]}};
+  }});
+  function Planner() {}
+  app.scope.window = {HyroxTeamPlanner:Planner};
+  app.props.planningRoster = [{userId:ids[0],displayName:'Conta atual',isCurrent:true}];
+  await app.open(); await flush(); app.render();
+  const el = app.nodes().find(n=>n.type===Planner);
+  assert.ok(el); assert.equal(el.props.team,null);
+  assert.deepEqual(Array.from(el.props.roster,p=>p.displayName),['Conta atual','Partner Example','Colega do clube']);
+  assert.equal(el.props.roster[2].performance,null);
+  assert.ok(!app.calls.some(c=>!['list','detail','roster'].includes(c.body.action)));
+  app.unmount();
 });

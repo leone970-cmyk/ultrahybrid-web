@@ -115,6 +115,15 @@
     return Number.isFinite(total) && total >= 8*60 && total <= 8*1800 ? total/8 : null;
   }
 
+  function chosenRun(profile,slot) {
+    const options = profile?.runOptions;
+    return Array.isArray(options) && options.length === 2 ?
+      options.find(option=>option.id===slot.runBasis) || options[0] : null;
+  }
+  function runOptionLabel(option) {
+    const date = option.meta.date.split("-").reverse().join("/");
+    return option.meta.label + " · " + date + " · " + clock(option.pace) + "/km";
+  }
   function memberData(slot, roster, division, convertTest) {
     const profile = slot.origin==="app" && roster.find(r=>r.userId === slot.profile);
     const test = slot.runMode==="test";
@@ -130,6 +139,14 @@
     if (profile) {
       const usable = ["estimate","individual","manual"].includes(profile.performance?.basis);
       let performance = usable ? profile.performance : {basis:"manual",stationSeconds:{},source:{kind:"manual"}};
+      const choice = chosenRun(profile,slot);
+      if (choice) {
+        performance = {...performance, basis:choice.id==="race" ? "individual" : "estimate",
+          runPaceSec:choice.pace,runSeconds:choice.runSeconds,
+          sources:{...performance.sources,run:choice.meta},
+          source:{...performance.source,kind:choice.id==="race" ? "race" : "estimate",
+            category:choice.meta.category || "",date:choice.meta.date,event:choice.meta.label}};
+      }
       if (!positive(performance.runPaceSec) && positive(pace)) {
         performance = {...performance,runPaceSec:pace,sources:{...performance.sources,run:runSource}};
       }
@@ -145,6 +162,7 @@
     const selected = slot.origin==="app" && roster.find(p=>p.userId === slot.profile);
     const standalone = slot.origin==="outside";
     const measured = selected && ["estimate","individual","manual"].includes(selected.performance?.basis) && positive(selected.performance.runPaceSec);
+    const choice = chosenRun(selected,slot);
     const update = patch => onChange({...slot,...patch});
     return h("fieldset",null,h("legend",null,"Atleta " + (slot.slot + 1)),
       field("Origem do atleta " + (slot.slot+1),h("select",{value:slot.origin,onChange:e=>onChange({...blankMember(slot.slot),origin:e.target.value})},
@@ -152,7 +170,10 @@
       slot.origin==="app" && field("Atleta disponível nesta ficha",h("select",{value:slot.profile,onChange:e=>onChange({...blankMember(slot.slot),origin:"app",profile:e.target.value})},
         h("option",{value:""},"Escolher atleta do app"),
         roster.map(person=>h("option",{key:person.userId,value:person.userId,disabled:used.includes(person.userId) && person.userId!==slot.profile},person.displayName)))),
-      selected && h("p",{className:"uh-plan-note"},(selected.sourceLabel || "Referência da ficha disponível.") +
+      choice && field("Base de corrida",h("select",{value:choice.id,onChange:e=>update({runBasis:e.target.value})},
+        selected.runOptions.map((option,index)=>h("option",{key:option.id,value:option.id},
+          runOptionLabel(option) + (index===0 ? " (padrão)" : ""))))),
+      selected && !choice && h("p",{className:"uh-plan-note"},(selected.sourceLabel || "Referência da ficha disponível.") +
         (measured ? " · Corrida de referência " + clock(selected.performance.runPaceSec) + "/km." : " · Informe um ritmo ou teste para simular com este atleta.")),
       (standalone || selected && !measured) && h(root.React.Fragment,null,
         h("div",{className:"uh-person-grid"},standalone && field("Nome ou apelido",h("input",{value:slot.name,maxLength:65,onChange:e=>update({name:e.target.value}),placeholder:"Atleta " + (slot.slot+1)})),
@@ -199,12 +220,12 @@
     try { return core.forecast(team,options); }
     catch(error) { return {ok:false,rows:[],totals:{},warnings:[error.message || "Revise os tempos informados."]}; }
   }
-  function ForecastPanel({team, shared, onReview, references}) {
+  function ForecastPanel({team, shared, onReview, references, initialComparable=false}) {
     const {useState,useMemo} = root.React;
     const [preset,setPreset] = useState("affinity"), [manual,setManual] = useState({});
     const [goalMode,setGoalMode] = useState("sub"), [goal,setGoal] = useState("");
     const [rox,setRox] = useState(""), [transition,setTransition] = useState("");
-    const [comparable,setComparable] = useState(false);
+    const [comparable,setComparable] = useState(initialComparable);
     const [allowRef,setAllowRef] = useState(true);
     const [assumedPaces,setAssumedPaces] = useState({});
     const [lastReview,setLastReview] = useState("");
@@ -215,10 +236,11 @@
     const descriptions = {balanced:format === "relay" ? "Rodízio" : "Divisão 50/50",affinity:"Por afinidade",manual:"Divisão manual"};
     const issues = [timingIssue("Roxzone",rox,true),timingIssue("Transições adicionais",transition,true),
       goalMode === "custom" && (!goal.trim() ? "Informe o tempo da meta." : timingIssue("Meta",goal))].filter(Boolean);
-    const missingPaces = members.filter(p=>!positive(p.performance?.runPaceSec));
+    const missingPaces = members.filter(p=>!["individual","estimate","manual"].includes(p.performance?.basis) || !positive(p.performance.runPaceSec));
     for (const p of missingPaces) {
       const raw = assumedPaces[p.userId];
-      const err = timingIssue("Hipótese de ritmo de " + p.displayName,raw);
+      let err = timingIssue("Hipótese de ritmo de " + p.displayName,raw);
+      if (!err && raw && (seconds(raw)<60 || seconds(raw)>1800)) err = "Confira o ritmo de " + p.displayName + " (1:00 a 30:00 por km).";
       if (err) issues.push(err);
     }
     const rosterOK = members.length === (format === "relay" ? 4 : 2) && new Set(members.map(p=>p.userId)).size === members.length;
@@ -252,7 +274,7 @@
         (r.runUserIds || []).map(name).join(" + ") || "—",clock(r.runSec),assigned || "—",clock(r.stationSec),
         ...(result?.goal?.budget ? [clock(budget?.runSec) + " / " + clock(budget?.stationSec)] : [])];
     });
-    const hasResult = (result?.rows || []).some(r=>positive(r.runSec) || positive(r.stationSec));
+    const hasResult = rows.length === stations.length;
     return h("div",null,
       shared && h(DivisionField,{format,value:sharedDivision,change:setSharedDivision}),
       h("div",{className:"uh-goal-grid"},field("Distribuição do trabalho",h("select",{value:preset,onChange:e=>{setPreset(e.target.value);setLastReview("");}},
@@ -263,6 +285,7 @@
       preset === "manual" && rosterOK && h(AllocationEditor,{format,members,manual,change:setManual}),
       h("label",{className:"uh-plan-choice"},h("input",{type:"checkbox",checked:allowRef,onChange:e=>setAllowRef(e.target.checked)}),"Usar referências estimadas do aplicativo nas estações ou na Roxzone sem tempo informado"),
       h("label",{className:"uh-plan-choice"},h("input",{type:"checkbox",checked:comparable,onChange:e=>setComparable(e.target.checked)}),"As cargas, distâncias e condições das referências são comparáveis para este cenário"),
+      shared && missingPaces.length > 0 && h("p",{className:"uh-plan-note"},"Você pode editar os ritmos abaixo para simular a equipe. As hipóteses ficam neste rascunho."),
       shared && missingPaces.length > 0 &&
         h("div",{className:"uh-person-grid"},missingPaces.map(p=>h("div",{key:p.userId},
           entry("Hipótese de ritmo de " + p.displayName + " (m:ss/km)",assumedPaces[p.userId] || "",v=>setAssumedPaces({...assumedPaces,[p.userId]:v}))))),
@@ -272,6 +295,7 @@
       rosterOK && !issueText && result && h(root.React.Fragment,null,
         result.warnings?.length > 0 && h("ul",{className:"uh-plan-note"},result.warnings.map((w,i)=>h("li",{key:i},w))),
         hasResult && h(root.React.Fragment,null,
+          !Number.isFinite(totals.finishSec) && h("p",{className:"uh-plan-note"},"A distribuição já está pronta para revisar. Um traço indica tempo em aberto."),
           h(Table,{caption:"Comparação de cenários",columns:["Estratégia","Tempo base","Distância à meta"],rows:Object.entries(models).map(([k,r])=>{
             const gap=r?.goal?.gapSec;
             return [descriptions[k],clock(r?.totals?.finishSec),Number.isFinite(gap) ? Math.round(gap)===0 ? "Na meta" : gap>0 ? "Ganhar " + clock(gap) : "Margem " + clock(-gap) : "—"];
@@ -286,7 +310,9 @@
             (result.rows || []).map((r,i)=>h("p",{key:r.key,className:"uh-plan-note"},"RUN " + (i+1) + " · " +
               [r.runSource,r.stationSource,r.recovery].filter(v=>typeof v==="string" && v).join(" · ")))),
           shared && result.strategy && typeof onReview === "function" && h("button",{type:"button",className:"race-button",onClick:()=>{
-            onReview({title:descriptions[preset] + " · " + (team.name || "Equipe"),strategy:result.strategy});
+            const assumed=missingPaces.filter(p=>positive(seconds(assumedPaces[p.userId]))).map(p=>p.displayName+" "+assumedPaces[p.userId]+"/km");
+            const strategy=assumed.length ? {...result.strategy,notes:result.strategy.notes+" Hipóteses de ritmo para esta simulação: "+assumed.join(", ")+". "} : result.strategy;
+            onReview({title:descriptions[preset] + " · " + (team.name || "Equipe"),strategy});
             setLastReview("Rascunho aberto no editor da equipe. Confira as etapas antes de salvar.");
           }},"Revisar plano da equipe"),lastReview && h("p",{role:"status"},lastReview))));
   }
@@ -384,4 +410,5 @@
 
   root.HyroxGoalPanel = HyroxGoalPanel;
   root.HyroxTeamPlanner = HyroxTeamPlanner;
+  root.HyroxSharedAlternatives = ForecastPanel;
 })(typeof globalThis !== "undefined" ? globalThis : window);

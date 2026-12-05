@@ -299,3 +299,62 @@ test('division benchmarks follow an explicitly declared race class and give way 
   assert.match(ui.text(),/RUN 8/);
   assert.doesNotMatch(ui.text(),/Referência da categoria/);
 });
+
+test('a dated prior 10 km forecast supports a separate debut simulation without adding an athlete or team prediction', () => {
+  for (const compact of [true,false]) {
+    for (const viewer of ['profile-b','coach']) {
+      const c=context(), profile=db();
+      c.LS_USER.id=viewer;
+      profile.fitness={at:'2030-06-10',pred:{'10k':3255}};
+      const before=clone(profile);
+      const prior=c.debutPreviousSummary(profile,category,at);
+      assert.equal(prior.day,'2030-06-10');
+      assert.equal(prior.ten,3255);
+      assert.ok(prior.model.T>0);
+      assert.equal(c.hyroxDebutReference(profile,null,category,at),null);
+      assert.equal(c.debutPreviousSummary(profile,'Revezamento',at),null);
+      const ui=screen(c,{db:profile,category,categories:[category],compact,owner:'profile-b',
+        onMore:()=>{},autoRecord:()=>{throw Error('Archived scenarios must not be saved');},renderPanels:()=>null});
+      ui.render();
+      assert.match(ui.text(),/Simulação com o último resumo disponível/);
+      assert.match(ui.text(),/10\/06\/2030/);
+      assert.match(ui.text(),/3255/); // The shared test clock formatter displays seconds.
+      assert.match(ui.text(),new RegExp(c.raceClock(prior.model.T)));
+      assert.match(ui.text(),/Referência da categoria/);
+      assert.deepEqual(ui.saved,[]);
+      assert.deepEqual(clone(profile),before);
+      profile.hyrox._debutRun=mark(c);
+      ui.render();
+      assert.doesNotMatch(ui.text(),/último resumo disponível/);
+    }
+  }
+});
+
+test('archived simulation validates provenance, dates, pace and exclusions before offering a personal time', () => {
+  const c=context(), profile=db();
+  const f={at:'2030-06-10',pred:{'10k':3255}};
+  const fallback=overrides=>c.debutPreviousSummary({...profile,fitness:{...f,...overrides}},category,at);
+  for(const change of [{at:null},{at:'2030-02-31'},{at:'2030-06-13'},
+    {at:'2028-01-01'},{computedAt:'bad'},{computedAt:'2030-06-13T01:00:00Z'},
+    {computedAt:'2030-06-01T01:00:00Z'},{pred:{'10k':-1}},{pred:{'10k':'3000'}},
+    {excludeFromEstimate:true},{cal:{excludeFromEstimate:true}}]) {
+    const result=fallback(change);
+    assert.ok(result.reason,JSON.stringify(change));
+    assert.equal(result.model,undefined);
+  }
+  assert.ok(fallback({at:'2030-06-12',computedAt:'2030-06-12T15:00:00Z'}).model);
+  for(const change of [{at:'2030-06-12'},{sourceKey:'different-inputs'},
+    {cal:{sourceKey:'different-inputs'}},{populationKey:'obsolete'}]) {
+    const simulated=fallback(change);
+    assert.ok(simulated.model && simulated.note,JSON.stringify(change));
+  }
+  const sourceKey=c.estCalibrationKey(profile);
+  assert.ok(fallback({at:'2030-01-10',sourceKey}).model);
+  assert.equal(fallback({sourceKey:'outdated'}).ten,3255);
+  profile.hyrox._history=[{id:'excluded',category,date:'2030-05-01',excludeFromEstimate:true}];
+  assert.match(fallback({}).reason,/excluídos/);
+  assert.match(fallback({sourceKey}).reason,/mudaram/);
+  assert.equal(fallback({sourceKey}).ten,undefined);
+  profile.hyrox._history=[];
+  assert.match(fallback({cal:{results:[{id:'drop',excludeFromEstimate:true}]}}).reason,/excluídos/);
+});
