@@ -6,12 +6,14 @@
 //    App instalado (UltraHybrid): o manifesto vai pela rede primeiro; os ícones têm nome com versão (uh-…-v1.png) e
 //    saem da cópia (ícone novo = nome novo, então nunca fica preso no antigo).
 // 2) Avisos do cronômetro: tocar no aviso volta para a aba do app que mandou.
-const V='bp-site-v2';   // trocar o número apaga a cópia antiga no próximo acesso
+const V='bp-site-v2'; // Cache público compartilhado com as versões anteriores do app.
 const SCOPE=self.registration.scope;   // https://ultrahybrid.com.br/ ou https://leone970-cmyk.github.io/black-panther/
 const ROOT=new URL(SCOPE).pathname;
 const HOME=new URL('./',SCOPE).href,BANCO=new URL('banco.html',SCOPE).href,CONFIG=new URL('config.js',SCOPE).href;
 const MANIFEST=new URL('manifest.webmanifest',SCOPE).href;
 const STRATEGY=['hyrox-strategy.js','hyrox-strategy-ui.js','hyrox-team-strategy.js','hyrox-planner-ui.js'].map(file=>new URL(file,SCOPE).href);
+const RELEASE_SCRIPTS=['hyrox-team-strategy.2bf42277.js','hyrox-planner-ui.a1920f51.js'].map(file=>new URL(file,SCOPE).href);
+const RELEASE_NAME=/^hyrox-(?:team-strategy|planner-ui)\.[a-f0-9]{8,40}\.js$/;
 const ICONS=['uh-icon-192-v1.png','uh-icon-512-v1.png','uh-maskable-192-v1.png','uh-maskable-512-v1.png','uh-apple-180-v1.png','uh-favicon-32-v1.png','uh-favicon-16-v1.png','uh-favicon-v1.ico'].map(f=>new URL(f,SCOPE).href);
 const ICON_RX=/^(uh-[a-z0-9-]+\.(png|ico)|favicon\.ico)$/;
 const LIBS=['https://unpkg.com/react@18.3.1/umd/react.production.min.js','https://unpkg.com/react-dom@18.3.1/umd/react-dom.production.min.js','https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2.117.2'];
@@ -20,27 +22,63 @@ const LIB_HOSTS=['unpkg.com','cdn.jsdelivr.net','fonts.googleapis.com','fonts.gs
 const okPage=r=>r&&r.ok&&!r.redirected&&r.type==='basic';
 async function keep(key,res){try{const c=await caches.open(V);await c.put(key,res);}catch(e){}}
 
-self.addEventListener('install',e=>{self.skipWaiting();e.waitUntil((async()=>{
+function isReleaseScript(url){
+  return url.origin===self.location.origin && !url.search && url.pathname.startsWith(ROOT) &&
+    RELEASE_NAME.test(url.pathname.slice(ROOT.length));
+}
+function isScriptResponse(response){
+  return okPage(response) && /javascript|ecmascript/i.test(response.headers.get('Content-Type')||'');
+}
+async function keepPage(cache,page){
+  const html=await page.clone().text();
+  const urls=new Set();
+  for(const tag of html.matchAll(/<script\b[^>]*?\bsrc\s*=\s*["']([^"']+)["'][^>]*>/gi)){
+    const url=new URL(tag[1],SCOPE);
+    if(isReleaseScript(url))urls.add(url.href);
+  }
+  // Só substitui a página offline depois de guardar os scripts que ela solicita.
+  await Promise.all([...urls].map(url=>ensureScript(cache,url)));
+  await cache.put(HOME,page);
+}
+async function ensureScript(cache,url){
+  if(await cache.match(url))return;
+  const script=await fetch(new Request(url,{cache:'no-cache'}));
+  if(!isScriptResponse(script))throw new Error('Script indisponível');
+  await cache.put(url,script);
+}
+self.addEventListener('install',e=>{e.waitUntil((async()=>{
   const c=await caches.open(V);
   await Promise.all([
-    ...[HOME,BANCO,CONFIG,MANIFEST,...STRATEGY].map(u=>fetch(new Request(u,{cache:'no-cache'})).then(r=>okPage(r)?c.put(u,r):null).catch(()=>null)),
+    fetch(new Request(HOME,{cache:'no-cache'})).then(r=>okPage(r)?keepPage(c,r):null).catch(()=>null),
+    ...[BANCO,CONFIG,MANIFEST,...STRATEGY].map(u=>fetch(new Request(u,{cache:'no-cache'})).then(r=>okPage(r)?c.put(u,r):null).catch(()=>null)),
     ...ICONS.map(u=>c.match(u).then(h=>h||fetch(u).then(r=>okPage(r)?c.put(u,r):null)).catch(()=>null)),
     ...LIBS.map(u=>c.match(u).then(h=>h||fetch(new Request(u,{mode:'cors',credentials:'omit'})).then(r=>r.ok?c.put(u,r):null)).catch(()=>null))]);
+  await Promise.all(RELEASE_SCRIPTS.map(url=>ensureScript(c,url).catch(()=>null)));
+  await self.skipWaiting();
 })());});
-self.addEventListener('activate',e=>e.waitUntil((async()=>{
-  for(const k of await caches.keys())if(k.startsWith('bp-site-')&&k!==V)await caches.delete(k);
-  await self.clients.claim();
-})()));
+self.addEventListener('activate',e=>e.waitUntil(self.clients.claim()));
 
-// página: rede primeiro; sem internet (ou rede que não responde em ms) usa a cópia; a resposta nova sempre atualiza a cópia
-async function netFirst(req,key,ms){
-  const c=await caches.open(V);
-  const net=fetch(req).then(r=>{if(okPage(r))keep(key,r.clone());return r;});
-  const hit=await c.match(key);
-  if(!hit)return net;
-  return new Promise(res=>{let done=false;const t=setTimeout(()=>{if(!done){done=true;res(hit);}},ms);
-    net.then(r=>{if(done)return;done=true;clearTimeout(t);res(r.ok||r.type==='opaqueredirect'?r:hit);},()=>{if(done)return;done=true;clearTimeout(t);res(hit);});});
+// A navegação e os scripts revalidam o cache HTTP. A cópia offline usa a URL exata da versão.
+function netFirst(event,key,ms,write=true){
+  const network=fetch(event.request,{cache:'no-cache'});
+  const cache=caches.open(V);
+  event.waitUntil(network.then(async response=>{
+    if(!write||!okPage(response))return;
+    const copy=response.clone(),target=await cache;
+    if(key===HOME){await keepPage(target,copy);return;}
+    if(isReleaseScript(new URL(key))&&!isScriptResponse(copy))return;
+    await target.put(key,copy);
+  }).catch(()=>{}));
+  return cache.then(c=>c.match(key)).then(hit=>{
+    if(!hit)return network;
+    return new Promise(resolve=>{
+      const timer=setTimeout(()=>resolve(hit),ms);
+      network.then(r=>{clearTimeout(timer);resolve(r.ok||r.type==='opaqueredirect'?r:hit);},
+        ()=>{clearTimeout(timer);resolve(hit);});
+    });
+  });
 }
+
 // ícone com versão no nome: cópia guardada primeiro (mesmo site)
 async function iconFirst(req){
   const c=await caches.open(V),hit=await c.match(req.url,{ignoreSearch:true});if(hit)return hit;
@@ -58,12 +96,13 @@ self.addEventListener('fetch',e=>{
   if(u.origin===self.location.origin){
     if(req.mode==='navigate'){
       const p=u.pathname,key=p===ROOT||p===ROOT+'index.html'?HOME:p===ROOT+'banco.html'?BANCO:null;
-      if(key)e.respondWith(netFirst(req,key,4000));
+      if(key)e.respondWith(netFirst(e,key,4000,!u.search));
       return;
     }
-    if(u.pathname===ROOT+'config.js')e.respondWith(netFirst(req,CONFIG,3000));
-    else if(STRATEGY.includes(u.origin+u.pathname))e.respondWith(netFirst(req,u.origin+u.pathname,3000));
-    else if(u.pathname===ROOT+'manifest.webmanifest')e.respondWith(netFirst(req,MANIFEST,3000));
+    if(u.search)return;
+    if(u.pathname===ROOT+'config.js')e.respondWith(netFirst(e,CONFIG,3000));
+    else if(STRATEGY.includes(u.href)||isReleaseScript(u))e.respondWith(netFirst(e,u.href,3000));
+    else if(u.pathname===ROOT+'manifest.webmanifest')e.respondWith(netFirst(e,MANIFEST,3000));
     else if(u.pathname.startsWith(ROOT)&&ICON_RX.test(u.pathname.slice(ROOT.length)))e.respondWith(iconFirst(req));
     return;
   }
