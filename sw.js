@@ -11,6 +11,7 @@ const SCOPE=self.registration.scope;   // https://ultrahybrid.com.br/ ou https:/
 const ROOT=new URL(SCOPE).pathname;
 const HOME=new URL('./',SCOPE).href,BANCO=new URL('banco.html',SCOPE).href,CONFIG=new URL('config.js',SCOPE).href;
 const MANIFEST=new URL('manifest.webmanifest',SCOPE).href;
+const STRATEGY=['hyrox-strategy.js','hyrox-strategy-ui.js'].map(file=>new URL(file,SCOPE).href);
 const ICONS=['uh-icon-192-v1.png','uh-icon-512-v1.png','uh-maskable-192-v1.png','uh-maskable-512-v1.png','uh-apple-180-v1.png','uh-favicon-32-v1.png','uh-favicon-16-v1.png','uh-favicon-v1.ico'].map(f=>new URL(f,SCOPE).href);
 const ICON_RX=/^(uh-[a-z0-9-]+\.(png|ico)|favicon\.ico)$/;
 const LIBS=['https://unpkg.com/react@18.3.1/umd/react.production.min.js','https://unpkg.com/react-dom@18.3.1/umd/react-dom.production.min.js','https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2.117.2'];
@@ -22,7 +23,7 @@ async function keep(key,res){try{const c=await caches.open(V);await c.put(key,re
 self.addEventListener('install',e=>{self.skipWaiting();e.waitUntil((async()=>{
   const c=await caches.open(V);
   await Promise.all([
-    ...[HOME,BANCO,CONFIG,MANIFEST].map(u=>fetch(new Request(u,{cache:'no-cache'})).then(r=>okPage(r)?c.put(u,r):null).catch(()=>null)),
+    ...[HOME,BANCO,CONFIG,MANIFEST,...STRATEGY].map(u=>fetch(new Request(u,{cache:'no-cache'})).then(r=>okPage(r)?c.put(u,r):null).catch(()=>null)),
     ...ICONS.map(u=>c.match(u).then(h=>h||fetch(u).then(r=>okPage(r)?c.put(u,r):null)).catch(()=>null)),
     ...LIBS.map(u=>c.match(u).then(h=>h||fetch(new Request(u,{mode:'cors',credentials:'omit'})).then(r=>r.ok?c.put(u,r):null)).catch(()=>null))]);
 })());});
@@ -61,6 +62,7 @@ self.addEventListener('fetch',e=>{
       return;
     }
     if(u.pathname===ROOT+'config.js')e.respondWith(netFirst(req,CONFIG,3000));
+    else if(STRATEGY.includes(u.origin+u.pathname))e.respondWith(netFirst(req,u.origin+u.pathname,3000));
     else if(u.pathname===ROOT+'manifest.webmanifest')e.respondWith(netFirst(req,MANIFEST,3000));
     else if(u.pathname.startsWith(ROOT)&&ICON_RX.test(u.pathname.slice(ROOT.length)))e.respondWith(iconFirst(req));
     return;

@@ -36,6 +36,7 @@ function context(extra = {}) {
     fitnessReport:()=>({ok:true,pred:{'10k':{t:3000,t15:3000}},conf:'média',train:{},trainings:[]}),
     ...extra
   });
+  vm.runInContext(section('function estActivityFinished(', 'function fitnessReport('), c);
   vm.runInContext(singleFunction('legTime'), c);
   vm.runInContext(section('const HX_REF=', 'function fitnessSame('), c);
   vm.runInContext(section('const EST=', 'function RaceEstimate('), c);
@@ -161,7 +162,7 @@ test('population recalibration ignores legacy own factors and factors based on e
   const c=context(), db=dbOf([race()]);
   db.fitness={cal:{n:2,own:1.1,global:1.1,results:[]}};
   assert.equal(c.popCalibration([{id:'owner',payload:db}]).n,0);
-  db.fitness.cal={...db.fitness.cal,modelVersion:'recovery-context-v1',sourceKey:c.estCalibrationKey(db)};
+  db.fitness.cal={...db.fitness.cal,modelVersion:vm.runInContext('EST.modelVersion', c),sourceKey:c.estCalibrationKey(db)};
   assert.equal(c.popCalibration([{id:'owner',payload:db}]).n,2);
   const a=c.popCalibration([{id:'owner',payload:db}]);
   db.hyrox._history[0].splits.run_1.tempo++;
@@ -185,7 +186,7 @@ test('saved predictions become unusable after a source edit or a population repl
   db.fitness={pred:{'5k':1500},hyrox:{T:5000}};
   assert.equal(c.estFitnessFresh(db),false);
   assert.deepEqual(plain(c.tmPaceCtx(db).pred),{});
-  db.fitness={...db.fitness,modelVersion:'recovery-context-v1',sourceKey:c.estCalibrationKey(db),populationKey:null};
+  db.fitness={...db.fitness,modelVersion:vm.runInContext('EST.modelVersion', c),sourceKey:c.estCalibrationKey(db),populationKey:null};
   assert.equal(c.estFitnessFresh(db),true);
   assert.equal(c.tmPaceCtx(db).pred['5k'],1500);
   db.fitness.pop={...c.popCalibration([{id:'owner',payload:db}]),ownerSourceKey:c.estCalibrationKey(db)};
