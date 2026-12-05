@@ -69,6 +69,39 @@ test("personal time target and base stay distinct",()=>{
   assert.equal(mark.T,4200);
   assert.deepEqual(mark.runs,Array(8).fill(300));
 });
+test("a prior doubles running total supplies a contextual pace in a private relay only when the profile lacks a pace",()=>{
+  const roster=[{userId:"member",displayName:"Titular",isCurrent:true,performance:null},
+    {userId:"known",displayName:"Atleta medido",performance:{basis:"individual",runPaceSec:265,source:{kind:"race",date:"2020-01-01"}}}];
+  const original=JSON.stringify(roster);
+  const screen=mount("HyroxTeamPlanner",{roster,own:true,convertTest:()=>assert.fail("Doubles time is already a race running time")});
+  screen.field("Formato da prova","relay");
+  screen.field("Referência de corrida","doubles",0);
+  for(const value of ["0:00","7:59","4:00:01","38:60"]) {
+    screen.field("Tempo total das 8 corridas",value);
+    assert.match(screen.content(),/precisa da soma das oito corridas/);
+  }
+  for(const value of ["8:00","4:00:00","38:56"]) {
+    screen.field("Tempo total das 8 corridas",value);
+    assert.doesNotMatch(screen.content(),/precisa da soma das oito corridas/);
+  }
+  for(let i=0;i<3;i++) screen.field("Ritmo de corrida no HYROX (m:ss/km)","5:00",i);
+  assert.match(screen.content(),/A dupla correu junta a 4:52\/km/);
+  assert.match(screen.content(),/Titular: ritmo observado em dupla/);
+  assert.match(screen.content(),/RUN 8 \+ Wall Balls/);
+  assert.match(screen.content(),/8 estaç/);
+  screen.field("Atleta disponível nesta ficha","known");
+  assert.doesNotMatch(screen.content(),/Tempo total das 8 corridas/);
+  assert.match(screen.content(),/4:25\/km/);
+  assert.equal(JSON.stringify(roster),original);
+});
+test("doubles running evidence cannot set a station",()=>{
+  const members=["a","b"].map(userId=>({userId,performance:{basis:"manual",runPaceSec:300,
+    stationSeconds:{ski:80},sources:{run:{kind:"doubles-run"},ski:{kind:"doubles-run"}},source:{}}}));
+  const plan=model.forecast({format:"doubles",comparabilityConfirmed:true,members},{roxzoneSec:245});
+  assert.equal(plan.ok,true);
+  assert.equal(plan.rows[0].comparable,false);
+  assert.ok(plan.rows[0].stationDetails.every(d=>d.population));
+});
 test("official relay and doubles options change with format, without guessing a division",()=>{
   const screen=mount("HyroxTeamPlanner",{roster:[],own:false});
   assert.match(screen.content(),/Dupla mista/);

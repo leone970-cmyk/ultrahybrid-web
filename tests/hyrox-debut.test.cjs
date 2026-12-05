@@ -246,3 +246,56 @@ test('team categories open the selected planner and never record an individual t
     assert.deepEqual(events, [['uh:open-hyrox-planner',format]]);
   }
 });
+
+test('debut distinguishes own runs from a missing or stale coach summary', () => {
+  const c=context(), profile=db();
+  const ui=screen(c,{db:profile,category,categories:[category],compact:false,owner:'profile-b',renderPanels:()=>null});
+  ui.render();
+  assert.match(ui.text(), /Ainda falta uma referência/);
+  assert.match(ui.text(), /calculado na conta do atleta/);
+  assert.match(ui.text(), /Calcular com esta marca/);
+  profile.fitness={pred:{'10k':2800}};
+  ui.render();
+  assert.match(ui.text(), /salva precisa ser atualizada/);
+  c.LS_USER.id='profile-b';
+  ui.render();
+  assert.match(ui.text(), /Sincronize suas corridas/);
+  assert.doesNotMatch(ui.text(), /calculado na conta do atleta/);
+});
+
+test('a missing personal prediction shows contextual Rio medians without recording a predicted time', () => {
+  for (const compact of [true,false]) {
+    for (const viewer of ['profile-b','coach']) {
+      const c=context(), profile=db();
+      c.LS_USER.id=viewer;
+      const original=clone(profile);
+      const ui=screen(c,{db:profile,category,categories:[category],compact,owner:'profile-b',
+        onMore:()=>{},autoRecord:()=>{throw Error('Benchmarks must never be written to the profile');},renderPanels:()=>null});
+      const nodes=ui.render();
+      assert.match(ui.text(),/Referência da categoria · Open/);
+      for(const value of ['Feminino','Masculino','1:37:17','1:28:03']) assert.ok(ui.text().includes(value));
+      assert.ok(ui.text().includes(compact?'Informar uma marca':'Calcular com esta marca'));
+      assert.equal(nodes.filter(n=>n.type==='a' && new URL(n.props.href).hostname==='results.hyrox.com').length,2);
+      assert.deepEqual(ui.saved,[]);
+      assert.deepEqual(clone(profile),original);
+      assert.equal(c.debutCategoryContext('Revezamento',null),null);
+    }
+  }
+});
+
+test('division benchmarks follow an explicitly declared race class and give way to a personal debut prediction', () => {
+  const c=context(), profile=db();
+  const ui=screen(c,{db:profile,category:'Individual Pro',categories:['Individual Pro'],compact:false,owner:'profile-b',
+    challenge:{type:'HYROX',division:'Individual Pro Women'},renderPanels:()=>null});
+  ui.render();
+  assert.match(ui.text(),/Referência da categoria · Pro/);
+  assert.match(ui.text(),/1:31:47/);
+  assert.doesNotMatch(ui.text(),/1:25:33|1:37:17/);
+  ui.render({challenge:{type:'HYROX',division:'Individual Pro'}});
+  assert.match(ui.text(),/1:31:47/);
+  assert.match(ui.text(),/1:25:33/);
+  profile.hyrox._debutRun=mark(c);
+  ui.render();
+  assert.match(ui.text(),/RUN 8/);
+  assert.doesNotMatch(ui.text(),/Referência da categoria/);
+});

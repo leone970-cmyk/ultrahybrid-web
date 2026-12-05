@@ -7,6 +7,7 @@ const html = fs.readFileSync(path.join(__dirname,'../index.html'),'utf8');
 const before = html.indexOf('function hyroxPlanningMember('), after = html.indexOf('function TrainingApp(',before);
 assert.ok(after > before && before >= 0);
 const run = vm.createContext({
+  HYROXTeamStrategy:require('../hyrox-team-strategy.js'),
   localDay:d=>d.toISOString().slice(0,10), debutRecentDay:()=>true, HX_TEAM_STATIONS:[['ski'],['row']],
   hyroxDebutReference:(db,live)=> live || null, legTime:(race,key)=>race.splits?.[key]?.tempo || 0
 });
@@ -39,6 +40,20 @@ test('parciais de corrida de dupla, registros excluídos e resultados futuros n�
   const [own]=run.hyroxLocalPlanningRoster([],record,'a',false,null,now);
   assert.equal(own.performance.runPaceSec,263.5);
   assert.equal(own.performance.stationSeconds.ski,275);
+  assert.equal(own.performance.sources.ski.distanceM,1000);
   assert.equal(own.performance.runSeconds.length,8);
   assert.ok(!Object.hasOwn(own.performance.stationSeconds,'row'));
+});
+test('um PR exato do ergômetro entra com procedência mesmo sem ritmo conhecido; marcas de distância diferente e futuras ficam de fora',()=>{
+  const record={...a,payload:{alunos:[{id:'inner'}],prs:{inner:{
+    ski:{valor:230,dist:1000,unidade:'seg'},remo:{valor:500,dist:2000,unidade:'seg'}}}}};
+  let [entry]=run.hyroxLocalPlanningRoster([],record,'a',false,null,now);
+  assert.equal(entry.performance,null);
+  assert.equal(entry.references.length,1);
+  assert.equal(entry.references[0].key,'ski');
+  assert.equal(entry.references[0].seconds,230);
+  assert.match(entry.references[0].label,/sem data/);
+  record.payload.prs.inner.ski.at='2026-12-08';
+  [entry]=run.hyroxLocalPlanningRoster([],record,'a',false,null,now);
+  assert.equal(entry.references.length,0);
 });

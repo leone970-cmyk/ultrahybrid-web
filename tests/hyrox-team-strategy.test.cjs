@@ -98,6 +98,31 @@ test('unconfirmed comparisons calculate a reference scenario and never attribute
   assert.equal(model.forecast(q,{...base,allowPopulation:false}).totals.finishSec,null);
 });
 
+test('relay uses only known 1000 m erg marks without a global load confirmation',()=>{
+  const q=team([member(0,130),member(1,150),member(2,190),member(3,170)]);
+  q.comparabilityConfirmed=false;
+  q.members[0].performance.sources={ski:{kind:'race',distanceM:1000,date:'2026-10-01'}};
+  q.members[2].performance.sources={ski:{kind:'race',distanceM:1000,date:'2026-12-06'}};
+  q.members[3].performance.sources={ski:{kind:'race',distanceM:1000,date:'2026-10-01',compatible:false}};
+  const refs={p0:[
+    {key:'row',kind:'station-pr',seconds:230,compatible:true,distanceM:1000},
+    {key:'sled_push',kind:'station-pr',seconds:50,compatible:true,distanceM:1000}
+  ],p1:[{key:'ski',kind:'station-pr',seconds:170,compatible:true,distanceM:500}]};
+  const f=model.forecast(q,{...base,referencesByMemberId:refs});
+  assert.deepEqual(f.rows.map(r=>r.runUserIds[0]),['p0','p1','p2','p3','p0','p1','p2','p3']);
+  assert.equal(f.rows[0].stationSec,130);
+  assert.equal(f.rows[4].stationSec,230);
+  assert.equal(f.totals.populationStations,6);
+  assert.ok(f.rows.every(r=>!r.comparable));
+  const duo=team(q.members.slice(1,3));duo.comparabilityConfirmed=false;
+  assert.ok(model.forecast(duo,{...base,referencesByMemberId:refs}).rows[0].stationDetails.every(d=>d.population));
+  const shared=member(0,123);shared.performance.source.sourceId='race-101';
+  const sharedResult=model.forecast({...q,members:[shared,...q.members.slice(1)]},base);
+  assert.equal(sharedResult.rows[0].stationSec,123);
+  shared.performance.source.event='Simulado de estreia';
+  assert.ok(model.forecast({...q,members:[shared,...q.members.slice(1)]},base).rows[0].stationDetails[0].population);
+});
+
 test('uses only station-specific personal marks from the existing local database',()=>{
   const db={alunos:[{id:'person'}],prs:{person:{ski:{valor:220,dist:1000,unidade:'seg'},remo:{valor:500,dist:2000,unidade:'seg'},deadlift:{valor:160,unidade:'kg'}}},
     hyrox:{burpee:{tempo:180},lunge:{tempo:170,at:'2026-12-06'}}};

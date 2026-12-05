@@ -8,14 +8,21 @@
 
   // Full individual station durations and running profile used by hyroxFromTraining.
   const reference = {ski:285, sled_push:190, sled_pull:280, burpee:290, row:285, farmers:125, lunge:270, wallball:300};
+  // Median splits from the same set of mixed relay finishers, in seconds.
+  // Source: https://results.hyrox.com/season-9/?event=HMR_LR3MS4JI19F4&num_results=100&pid=list&search%5Bsex%5D=X
+  const mixedRelayEvent = {
+    availableFrom:"2026-11-23",count:83,
+    source:"resultados oficiais HYROX, Rio de Janeiro, 22/11/2026 (results.hyrox.com)",selection:" com cronometragem completa e sem penalidade registrada",
+    stations:{"ski":283,"sled_push":166,"sled_pull":248,"burpee":251,"row":276,"farmers":121,"lunge":247,"wallball":257},roxzone:323
+  };
   const keys = Object.freeze(Object.keys(reference));
   const workload = {ski:1000,sled_push:50,sled_pull:50,burpee:80,row:1000,farmers:200,lunge:100,wallball:100};
   const fade = [0.97, 0.99, 1, 1.01, 1.02, 1.03, 1.04, 1.06];
   const meanFade = fade.reduce((a,b) => a+b) / fade.length;
   const loaded = new Set(["sled_push","sled_pull","farmers","lunge","wallball"]);
   const sources = {race:"prova individual", manual:"marca informada", training:"treino compatível",
-    "station-pr":"PR específico da estação", "personal-estimate":"estimativa individual", hypothetical:"hipótese informada"};
-  const quality = {race:4, training:3, "station-pr":3, manual:2, "personal-estimate":1, hypothetical:0};
+    "station-pr":"PR específico da estação", "personal-estimate":"estimativa individual", "doubles-run":"ritmo observado em dupla", hypothetical:"hipótese informada"};
+  const quality = {race:4, training:3, "station-pr":3, manual:2, "personal-estimate":1, "doubles-run":0.5, hypothetical:0};
   const sum = arr => arr.reduce((a,b) => a+b, 0);
   const inRange = (n,min,max) => Number.isFinite(n) && n >= min && n <= max;
   const duration = (key,n) => key === "run" ? inRange(n,60,1800) : inRange(n,0.001,21600);
@@ -51,7 +58,8 @@
   }
 
   function mark(key,seconds,meta,day) {
-    if (!meta || !Object.hasOwn(sources,meta.kind) || !duration(key,seconds) || meta.compatible === false) return null;
+    if (!meta || !Object.hasOwn(sources,meta.kind) || !duration(key,seconds) || meta.compatible === false ||
+        (meta.kind === "doubles-run" && key !== "run")) return null;
     const date = meta.date || "";
     if (date && (dayValue(date) === null || date > day)) return null;
     const age = date ? (dayValue(day)-dayValue(date))/86400000 : null;
@@ -74,18 +82,28 @@
     const extras = options.referencesByMemberId && options.referencesByMemberId[member.userId];
     function read(key) {
       const candidates = [];
-      if (usable && (key==="run" || confirmed)) {
+      const erg = key === "ski" || key === "row";
+      function eligible(meta) {
+        return meta && (key === "run" || confirmed ||
+          (erg && meta.distanceM === 1000 && (meta.kind === "station-pr" ||
+            (meta.kind === "race" && dayValue(meta.date) !== null))));
+      }
+      if (usable) {
         let meta = perf.sources && perf.sources[key];
         if (typeof meta === "string") meta = {kind:meta};
-        if (!meta && base !== "estimate") meta = {kind:base === "individual" ? "race" : "manual",date:src.date,label:src.event};
-        if (meta && !(differentLoads[key] && meta.compatible !== true)) {
+        if (!meta && base !== "estimate") {
+          meta = {kind:base === "individual" ? "race" : "manual",date:src.date,label:src.event};
+          if (erg && base === "individual" && src.kind === "race" && src.sourceId &&
+              /^Individual (Open|Pro)$/.test(src.category) && !/simulad/i.test(src.event || "")) meta.distanceM = 1000;
+        }
+        if (eligible(meta) && !(differentLoads[key] && meta.compatible !== true)) {
           const data = mark(key,key === "run" ? perf.runPaceSec : perf.stationSeconds && perf.stationSeconds[key],
-            {compatible:key==="run" || confirmed,...meta},day);
+            {compatible:true,...meta},day);
           if (data) candidates.push(data);
         }
       }
       for (const ref of Array.isArray(extras) ? extras : []) {
-        if (ref && ref.key === key && (key==="run" || confirmed) &&
+        if (ref && ref.key === key && eligible(ref) &&
           !(differentLoads[key] && ref.compatible!==true)) {
           const data = mark(key,ref.seconds,ref,day);
           if (data) candidates.push(data);
@@ -197,7 +215,7 @@
       if (options[key] != null && !inRange(options[key],key==="goalSec" ? 1 : 0,key==="goalSec" ? 86400 : 21600)) return empty(format,"Confira os segundos informados para a meta e as transições.");
     }
     const warnings = [], categories = team.members.map(m=>clean(m.performance?.source?.category));
-    if (!confirmed) warnings.push("Cenário de referência. Confirme cargas e distâncias para usar tempos pessoais das estações e sugerir afinidades.");
+    if (!confirmed) warnings.push("SkiErg e remo podem usar parciais individuais e PRs de 1.000 m. Para usar outras marcas pessoais, confirme cargas, distâncias e condições.");
     const targetCategory = clean(options.category || team.category || "");
     const division = sex(options.division || team.division || targetCategory);
     const sexes = team.members.map(m=>sex(m.sex || m.gender));
@@ -230,7 +248,8 @@
     const allPaces = completeSum(people.map(p=>p.pace?.seconds));
     const teamPace = allPaces === null ? null : allPaces/people.length;
     const allowPop = options.allowPopulation !== false;
-    const popScale = allowPop && teamPace !== null ? Math.pow(teamPace/340,0.7) : null;
+    const relayReference = allowPop && relay && division === "mixed" && day >= mixedRelayEvent.availableFrom ? mixedRelayEvent : null;
+    const popScale = !relayReference && allowPop && teamPace !== null ? Math.pow(teamPace/340,0.7) : null;
     const pro = !relay && targetLevel === "pro";
     const byId = new Map(people.map(p=>[p.id,p])), past = new Map();
     let referenceCount = 0;
@@ -243,12 +262,20 @@
       let workLeft = workload[key];
       const stationDetails = alloc.map((a,j)=>{
         const p = byId.get(a.userId), personal = p.stations[key];
-        const estimate = personal ? personal.seconds : popScale === null ? null : reference[key]*popScale*(pro ? 1.12 : 1);
+        let estimate = personal?.seconds ?? null;
+        let stationReference = personal?.source || "ausente";
+        if (!personal && relayReference) {
+          estimate = relayReference.stations[key];
+          stationReference = "mediana da estação no revezamento misto";
+        } else if (!personal && popScale !== null) {
+          estimate = reference[key]*popScale*(pro ? 1.12 : 1);
+          stationReference = "referência populacional do app";
+        }
         const workQuantity = j === alloc.length-1 ? workLeft : key==="wallball" ?
           Math.round(workload[key]*a.share/100) : round(workload[key]*a.share/100);
         workLeft = round(workLeft-workQuantity);
         return {userId:p.id,share:a.share,workQuantity,workUnit:key==="wallball" ? "reps" : "m",seconds:estimate,
-          source:personal?.source || (estimate===null ? "ausente" : "referência populacional do app"),population:!personal && estimate!==null};
+          source:stationReference,population:!personal && estimate!==null};
       });
       const work = completeSum(stationDetails.map(d=>d.workQuantity===0 ? 0 : d.seconds===null ? null : d.seconds*d.workQuantity/workload[key]));
       const stationSec = work===null ? null : round(work);
@@ -264,14 +291,20 @@
       return {key,runSec,stationSec,runUserIds:runners.map(p=>p.id),allocations:alloc,runSource,stationSource,
         stationDetails,recovery,comparable:comparable(people,key)};
     });
-    if (referenceCount) warnings.push(referenceCount+" estação(ões) com referência populacional da prova individual, ajustada ao ritmo médio da equipe; afinidades exigem marcas pessoais comparáveis.");
+    if (referenceCount && !relayReference) warnings.push(referenceCount+" estação(ões) com referência populacional da prova individual, ajustada ao ritmo médio da equipe; afinidades exigem marcas pessoais comparáveis.");
     if (preset === "affinity" && keys.some(key=>!comparable(people,key))) warnings.push("Estações sem marcas pessoais comparáveis de todos não atribuem vantagem individual. Nos empates o quarteto prioriza espaçar os blocos.");
     if (people.some(p=>[p.pace,...Object.values(p.stations)].some(m=>m && m.age>180))) warnings.push("Há referência individual com mais de 180 dias.");
     const runSec = completeSum(rows.map(r=>r.runSec)), stationSec = completeSum(rows.map(r=>r.stationSec));
     const known = rows.flatMap(r=>[r.runSec,r.stationSec]).filter(Number.isFinite);
     const knownSubtotalSec = known.length ? round(sum(known)) : null;
     let roxzoneSec = options.roxzoneSec ?? null, transitionSec = options.transitionSec ?? 0;
-    if (roxzoneSec===null && allowPop && runSec!==null && stationSec!==null) {
+    if (relayReference && (referenceCount || roxzoneSec===null)) {
+      const fallback = [referenceCount ? referenceCount+(referenceCount===1 ? " estação" : " estações") : "",roxzoneSec===null ? "Roxzone" : ""].filter(Boolean).join(" e ");
+      warnings.push("Referência para "+fallback+". Medianas de "+relayReference.count+" quartetos mistos"+relayReference.selection+". Fonte: "+relayReference.source+".");
+    }
+    if (roxzoneSec===null && relayReference) {
+      roxzoneSec = relayReference.roxzone;
+    } else if (roxzoneSec===null && allowPop && runSec!==null && stationSec!==null) {
       const fraction = 0.07 + 0.02*Math.max(0,Math.min(1,(teamPace-207)/170));
       roxzoneSec = round((runSec+stationSec)*fraction/(1-fraction));
       warnings.push("Roxzone estimada pela proporção de referência do app para prova individual ("+(fraction*100).toFixed(1)+"%). O total de equipe é provisório.");
@@ -279,7 +312,7 @@
     const finish = completeSum([runSec,stationSec,roxzoneSec,transitionSec]);
     const totals = {runSec:runSec===null ? null : round(runSec),stationSec:stationSec===null ? null : round(stationSec),knownSubtotalSec,
       roxzoneSec,transitionSec,finishSec:finish===null ? null : round(finish),
-      roxzoneSource:options.roxzoneSec!=null ? "informada" : roxzoneSec!==null ? "referência populacional" : "ausente",
+      roxzoneSource:options.roxzoneSec!=null ? "informada" : relayReference ? "mediana da Roxzone no revezamento misto" : roxzoneSec!==null ? "referência populacional" : "ausente",
       transitionSource:options.transitionSec!=null ? "adicional fora da Roxzone informado" : "nenhum adicional à Roxzone",
       populationStations:referenceCount};
     const target = options.subHour ? Math.min(3599,options.goalSec ?? 3599) : options.goalSec ?? null;
@@ -302,7 +335,8 @@
       if (pr && !pr.excluido && pr.dist===1000 && (!pr.unidade || pr.unidade==="seg") && duration(key,pr.valor)) {
         const date = pr.date || pr.data || pr.at || "";
         if (!date || (dayValue(date)!==null && date<=day))
-          out.push({kind:"station-pr",key,seconds:pr.valor,date,compatible:true,label:"PR individual de 1.000 m"});
+          out.push({kind:"station-pr",key,seconds:pr.valor,date,compatible:true,distanceM:1000,
+            label:"PR individual de 1.000 m"+(date ? "" : " (sem data registrada)")});
       }
     }
     for (const key of keys) {

@@ -107,15 +107,26 @@
   }
 
   function blankMember(index) {
-    return {origin:"outside", profile:"", name:"", runMode:"pace", km:"5", testTime:"", pace:"", stationTimes:{}, slot:index};
+    return {origin:"outside", profile:"", name:"", runMode:"pace", km:"5", testTime:"", pace:"", doublesRunTime:"", stationTimes:{}, slot:index};
+  }
+
+  function doublesPace(value) {
+    const total = seconds(value);
+    return Number.isFinite(total) && total >= 8*60 && total <= 8*1800 ? total/8 : null;
   }
 
   function memberData(slot, roster, division, convertTest) {
     const profile = slot.origin==="app" && roster.find(r=>r.userId === slot.profile);
     const test = slot.runMode==="test";
-    const pace = test ? (typeof convertTest==="function" && positive(seconds(slot.testTime)) ? convertTest(Number(slot.km),seconds(slot.testTime),division) : null) : seconds(slot.pace);
-    const runSource = test ? {kind:"personal-estimate",label:"estimativa a partir de " + slot.km + " km em " + slot.testTime,date:""} :
-      {kind:"hypothetical",label:"ritmo informado para este cenário",date:""};
+    let pace = seconds(slot.pace);
+    let runSource = {kind:"hypothetical",label:"ritmo informado para este cenário"};
+    if (test) {
+      pace = typeof convertTest==="function" && positive(seconds(slot.testTime)) ? convertTest(Number(slot.km),seconds(slot.testTime),division) : null;
+      runSource = {kind:"personal-estimate",label:"estimativa a partir de " + slot.km + " km em " + slot.testTime};
+    } else if (slot.runMode==="doubles") {
+      pace = doublesPace(slot.doublesRunTime);
+      runSource = {kind:"doubles-run",label:"oito corridas em " + slot.doublesRunTime};
+    }
     if (profile) {
       const usable = ["estimate","individual","manual"].includes(profile.performance?.basis);
       let performance = usable ? profile.performance : {basis:"manual",stationSeconds:{},source:{kind:"manual"}};
@@ -146,12 +157,16 @@
       (standalone || selected && !measured) && h(root.React.Fragment,null,
         h("div",{className:"uh-person-grid"},standalone && field("Nome ou apelido",h("input",{value:slot.name,maxLength:65,onChange:e=>update({name:e.target.value}),placeholder:"Atleta " + (slot.slot+1)})),
           field("Referência de corrida",h("select",{value:slot.runMode,onChange:e=>update({runMode:e.target.value})},
-            h("option",{value:"pace"},"Ritmo sustentável no HYROX"),h("option",{value:"test"},"Distância e tempo de treino"))),
+            h("option",{value:"pace"},"Ritmo sustentável no HYROX"),h("option",{value:"test"},"Distância e tempo de treino"),
+            h("option",{value:"doubles"},"8 corridas de uma dupla HYROX"))),
           slot.runMode==="test" ? h(root.React.Fragment,null,
             field("Distância do teste",h("select",{value:slot.km,onChange:e=>update({km:e.target.value})},
               ["3","5","10"].map(k=>h("option",{key:k,value:k},k+" km")))),
             entry("Tempo no teste",slot.testTime,v=>update({testTime:v}),"25:00")) :
-          entry("Ritmo de corrida no HYROX (m:ss/km)",slot.pace,v=>update({pace:v}),"4:45")),
+          slot.runMode==="doubles" ? entry("Tempo total das 8 corridas",slot.doublesRunTime,v=>update({doublesRunTime:v}),"m:ss") :
+            entry("Ritmo de corrida no HYROX (m:ss/km)",slot.pace,v=>update({pace:v}),"4:45")),
+        slot.runMode==="doubles" && h("p",{className:"uh-plan-note"},"Use a soma de RUN 1 a RUN 8 da súmula, sem estações e Roxzone. " +
+          (positive(pace) ? "A dupla correu junta a " + clock(pace) + "/km em média. Esse ritmo serve de referência para esta simulação." : "")),
         slot.runMode==="test" && positive(pace) && h("p",{className:"uh-plan-note"},"Ritmo HYROX estimado " + clock(pace) + "/km, pela projeção para 10 km e o ajuste do modelo de estreia. A intensidade do treino influencia essa referência.")),
       standalone && h("details",null,h("summary",null,"Tempos para completar cada estação"),
         h("p",{className:"uh-plan-note"},"Use o tempo da estação inteira na carga prevista para a prova."),
@@ -335,7 +350,10 @@
         if (positive(pick.performance?.runPaceSec)) continue;
       }
       const label = s.name || "Atleta " + (s.slot+1);
-      const paceError = s.runMode==="test" ? timingIssue(label + " · teste",s.testTime) : timingIssue(label + " · ritmo",s.pace);
+      let paceError;
+      if (s.runMode==="doubles") {
+        paceError = s.doublesRunTime.trim() && !doublesPace(s.doublesRunTime) ? label + " precisa da soma das oito corridas em m:ss ou h:mm:ss (de 8:00 a 4:00:00)." : null;
+      } else paceError = s.runMode==="test" ? timingIssue(label + " · teste",s.testTime) : timingIssue(label + " · ritmo",s.pace);
       if (paceError) issues.push(paceError);
       for (const [key,station] of stations) {
         const error = timingIssue(label + " · " + station,s.stationTimes[key]);
