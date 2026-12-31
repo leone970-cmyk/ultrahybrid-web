@@ -2388,15 +2388,24 @@ function HyroxPriorActivities({ record, onUpdate }) {
 }
 function GarminActivityGuide() {
   const h = React.createElement;
-  return h("details", { className: "feature-card hx-garmin-guide" },
+  const [pessoal, setPessoal] = React.useState(false);
+  const verificar = async (event) => {
+    if (!event.currentTarget.open || !client || location.hostname !== "ultrahybrid.com.br") return;
+    try {
+      const {data, error} = await client.functions.invoke("garmin-pessoal/app", {body:{action:"status"}});
+      setPessoal(!error && typeof data?.configurado === "boolean");
+    } catch { setPessoal(false); }
+  };
+  return h("details", { className: "feature-card hx-garmin-guide", onToggle: verificar },
     h("summary", null, "Garmin: atividades automáticas"),
+    pessoal && h("a", { href: "/garmin.html", className: "race-button secondary" }, "Meu Garmin e Claude"),
     h("p", { className: "tool-note" }, "Conecte Garmin Connect e Strava uma vez. As atividades que chegarem ao Strava entram na sincronização automática do UltraHybrid ao abrir o app."),
     h("ol", { className: "hx-steps" },
       h("li", null, "No Strava, abra Configurações e a opção de conectar aplicativo ou dispositivo."),
       h("li", null, "Escolha Garmin, entre na conta Garmin Connect e autorize o compartilhamento de atividades."),
       h("li", null, "Mantenha o Strava conectado aqui no UltraHybrid. Corridas, workouts e outras modalidades disponíveis serão consideradas no contexto das suas provas.")),
     h("a", { href: "https://support.strava.com/pt/articles/15401903-garmin-e-strava", target: "_blank", rel: "noopener noreferrer", className: "race-button secondary" }, "Ver instruções oficiais de conexão"),
-    h("p", { className: "tool-note small" }, "Essa conexão traz atividades. Sono, HRV e Body Battery precisam de uma conexão direta adicional com o Garmin, que ainda não está ativada neste app. Atividades antigas ausentes podem ser importadas nos formatos FIT, TCX, GPX, ZIP ou CSV do Garmin abaixo."));
+    h("p", { className: "tool-note small" }, "Essa conexão traz atividades. Sono, HRV e Body Battery precisam de uma conexão direta adicional com o Garmin, disponível apenas no painel pessoal autorizado. Atividades antigas ausentes podem ser importadas nos formatos FIT, TCX, GPX, ZIP ou CSV do Garmin abaixo."));
 }
 
 // End UltraHybrid shared teams and recovery context.

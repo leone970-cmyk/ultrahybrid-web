@@ -1,0 +1,86 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="theme-color" content="#101115">
+<meta name="referrer" content="no-referrer">
+<meta name="robots" content="noindex,nofollow">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; connect-src https://yijsgmunsqlqnvbincsy.supabase.co; script-src 'self' https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2.117.2; style-src 'unsafe-inline'; img-src 'self'; base-uri 'none'; form-action 'none';">
+<title>Garmin pessoal · Ultra Hybrid</title>
+<style>
+*{box-sizing:border-box}html{color-scheme:dark;background:#0b0c10;color:#f7f7f9;font:16px/1.55 system-ui,sans-serif}body{margin:0}main{width:min(100% - 36px,820px);margin:auto;padding:24px 0 70px}
+a{color:#d9f85a;text-underline-offset:4px}nav,.bar,.cta{display:flex;align-items:center;gap:12px;flex-wrap:wrap}nav,.bar{justify-content:space-between}nav{padding-bottom:19px;border-bottom:1px solid #303138}nav a{color:inherit;font-size:.88rem}
+.brand{font-size:17px;letter-spacing:-.7px;font-style:italic;font-weight:950}.brand b{color:#d7fa52}
+.kicker{font-size:.72rem;letter-spacing:.13em;font-weight:760;text-transform:uppercase;color:#cced56;margin:30px 0 7px}h1,h2,p{margin:0 0 12px}h1{font-size:clamp(2.1rem,6vw,3.3rem);line-height:1.1;letter-spacing:-.055em}h2{font-size:1.22rem;line-height:1.3;letter-spacing:-.025em}
+p,small,li{color:#c0c2cb}li{padding:5px 0}ol{padding-left:23px}li::marker{color:#d7fa52;font-weight:bold}
+section{padding:clamp(16px,4vw,26px);border:1px solid #30313a;border-radius:20px;margin:16px 0;background:#15161c}section>:last-child{margin-bottom:0}
+button,.btn,select{font:inherit;font-weight:680;border:1px solid #45464e;background:#22242b;color:#fafafa;border-radius:12px;padding:11px 16px;min-height:45px;cursor:pointer;text-decoration:none;display:inline-block}
+button:hover,.btn:hover{border-color:#e0ff62}button:disabled{opacity:.55;cursor:wait}.primary{background:#d7fa52;color:#141508;border-color:#d7fa52}.warn{color:#ffb1ae}
+button:focus-visible,a:focus-visible,select:focus-visible{outline:3px solid #b0a2ff;outline-offset:3px}
+[hidden]{display:none!important}code{overflow-wrap:anywhere;font-size:.91em;color:#ebedfa}.url{display:block;background:#090a0e;border-radius:10px;padding:12px;margin:10px 0}
+.step{color:#d7fa52;font-weight:800;font-size:.75rem;letter-spacing:.1em;margin-bottom:8px}#msg{padding:12px 15px;border-left:3px solid #d7fa52;background:#181a1f;color:#e0e2e9;margin-top:20px}
+#msg.error{border-color:#ffaca9;color:#ffcdca}#secret{padding:14px;border:1px solid #d7fa52;border-radius:12px;margin-top:18px;user-select:none}
+#secret input{width:100%;padding:13px;border:1px solid #555860;font:14px monospace;border-radius:9px;background:#0e0f13;margin:0 0 12px;user-select:text}
+#stats{display:grid;grid-template-columns:repeat(auto-fit,minmax(138px,1fr));gap:10px;margin:18px 0}
+.stat{padding:14px;background:#22232b;border-radius:12px}.stat b{display:block;font-size:1.48rem;font-variant-numeric:tabular-nums}
+.line{display:grid;grid-template-columns:70px 1fr auto;gap:8px;padding:10px 0;border-top:1px solid #30313a;font-size:.92rem}.line span:last-child{text-align:right}
+footer{margin:17px 2px;color:#a9abb5;font-size:.86rem}#tip{margin:14px 0 0}#feedback{color:#d7fa52;margin-top:12px;font-size:.925rem}b{color:#fafafa}#history{margin:12px 0}
+@media(max-width:510px){.line{grid-template-columns:55px 1fr}.line span:last-child{grid-column:2;text-align:left;color:#b9bac7}.cta>*{flex:1 1 auto;text-align:center}section{border-radius:15px}#stats{grid-template-columns:1fr 1fr}.stat{padding:11px}.stat b{font-size:1.18rem}}
+</style>
+</head>
+<body>
+<main>
+<nav><span class="brand">ULTRA <b>HYBRID</b></span><a href="/">Voltar ao app</a></nav>
+<div class="kicker">Área pessoal · Leitura</div>
+<h1>Garmin Connect</h1>
+<p>Consulte os dados sincronizados pelo relógio e escolha se quer liberar a leitura no Claude.</p>
+<div id="msg" role="status" aria-live="polite">Verificando sua sessão…</div>
+<section id="login" hidden>
+<h2>Entre pelo Ultra Hybrid</h2>
+<p>Use o perfil de atleta autorizado no mesmo navegador. Depois volte a esta aba.</p>
+<div class="cta"><a href="/" class="btn primary" target="_blank" rel="noopener">Entrar no app ↗</a><button id="again">Já entrei</button></div>
+</section>
+<div id="inside" hidden>
+<section id="setup" hidden>
+<div class="step">01 &nbsp; GARMIN</div>
+<h2>Configure a chave pessoal</h2>
+<ol>
+<li>Use sua chave ativa do <a href="https://connect.garmin.com/app/settings/personalApiToken" target="_blank" rel="noopener noreferrer">Garmin Connect ↗</a>. Se uma cópia ficou exposta, revogue-a e crie outra.</li>
+<li>Abra os <a href="https://supabase.com/dashboard/project/yijsgmunsqlqnvbincsy/functions/secrets" target="_blank" rel="noopener noreferrer">segredos no Supabase ↗</a>. Em <b>Name</b> ou <b>Key</b>, coloque <code>UH_GARMIN_PERSONAL_KEY</code>. Cole a chave Garmin em <b>Value</b> e salve.</li>
+<li>Volte aqui para testar. A chave da Garmin não deve ser colada em nenhuma conversa.</li>
+</ol>
+<button id="recheck" class="primary">Já salvei a chave</button>
+</section>
+<section id="panel" hidden>
+<div class="bar"><h2>Seu Garmin</h2><select aria-label="Período" id="days"><option value="7">7 dias</option><option value="14">14 dias</option><option value="28">28 dias</option></select></div>
+<p>Treinos, sono, VFC, Body Battery e VO₂ máx. O período inclui hoje, no horário de Belém.</p>
+<button class="primary" id="refresh">Consultar Garmin</button>
+<div id="stats"></div><div id="history"></div><p id="note" role="status"></p>
+</section>
+<section id="link" hidden>
+<div class="step">02 &nbsp; CLAUDE</div>
+<h2>Conectar seus dispositivos</h2>
+<p id="state"></p>
+<p>Ao gerar uma chave, você permite que o Claude consulte treinos e métricas de recuperação por 90 dias. Os resultados entram na conversa segundo as configurações de privacidade da sua conta Claude.</p>
+<div class="cta"><button class="primary" id="issue">Gerar chave do Claude</button><button class="warn" id="stop" hidden>Revogar acesso</button></div>
+<div id="secret" hidden>
+<p><b>Chave exclusiva do Claude</b><br>Copie agora. A chave só aparece nesta tela e some em 5 minutos ou ao sair.</p>
+<input type="password" id="key" readonly autocomplete="off" aria-label="Chave de acesso do Claude">
+<div class="cta"><button id="copy" class="primary">Copiar chave</button><button id="show">Mostrar</button><button id="clear">Fechar</button></div>
+</div>
+<p id="feedback" aria-live="polite"></p>
+<ol>
+<li>Em <a href="https://claude.ai/customize/connectors" target="_blank" rel="noopener noreferrer">Conectores do Claude ↗</a>, pelo navegador, escolha <b>Adicionar → Conector personalizado</b>.</li>
+<li>Use o nome <b>Ultra Hybrid Garmin</b> e o endereço abaixo.<code class="url" id="url"></code><button id="copyurl">Copiar endereço</button></li>
+<li>Selecione <b>API key</b> e envio por <b>Authorization: Bearer</b>. Cole apenas a chave do Claude gerada acima, sem acrescentar “Bearer”. Confirme a conexão.</li>
+</ol>
+<p id="tip"><b>Teste em uma conversa nova</b><br>“Consulte meu Garmin e mostre minha última corrida, com data, distância, ritmo e FC média. Avise se faltar algum dado.”</p>
+</section>
+</div>
+<footer>As consultas vão direto ao Garmin Connect pelo servidor do Ultra Hybrid. Este painel não grava os treinos no Strava, na ficha de alunos ou no cálculo da previsão HYROX. Para cortar o acesso à origem, revogue a chave pessoal na Garmin.</footer>
+</main>
+<script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2.117.2"></script>
+<script src="./garmin-pessoal.js"></script>
+</body>
+</html>
